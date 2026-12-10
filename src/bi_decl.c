@@ -154,6 +154,9 @@ void set_binary_info(struct fanpico_fw_settings *settings)
 #if SENSOR2_READ_PIN >= 0
 	bi_decl(bi_1pin_with_name(SENSOR2_READ_PIN, "Temperature Sensor2 (input)"));
 #endif
+#if CUBIX_K80_PROFILE && ONEWIRE_SUPPORT && !ONEWIRE_SHARED
+	bi_decl(bi_1pin_with_name(ONEWIRE_PIN, "1-Wire bus (DS18B20 probes)"));
+#endif
 }
 
 

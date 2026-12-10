@@ -152,7 +152,20 @@ double get_vsensor(uint8_t i, struct fanpico_config *config,
 				break;
 			}
 		}
+#if ONEWIRE_STALE_USES_DEFAULT
+		/* A bound probe that is absent from the bus, or whose last good
+		 * reading is older than this vsensor's timeout, is not a real
+		 * temperature: report default_temp (set it high, e.g. 100C, so
+		 * the fan map commands full cooling). A failed read does not
+		 * refresh onewire_temp_updated, so it ages out here too. */
+		if (idx >= 0 && s->timeout > 0
+			&& absolute_time_diff_us(state->onewire_temp_updated[idx],
+						 get_absolute_time()) / 1000000 > s->timeout)
+			idx = -1;
+		t = (idx >= 0 ? state->onewire_temp[idx] : s->default_temp);
+#else
 		t = (idx >= 0 ? state->onewire_temp[idx] : 0.0);
+#endif
 	} else  {
 		int count = 0;
 		t = 0.0;
