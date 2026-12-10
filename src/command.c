@@ -3024,6 +3024,41 @@ const struct cmd_t i2c_commands[] = {
 	{ 0, 0, 0, 0 }
 };
 
+#if FAULT_LADDER_SUPPORT
+/* SYStem:FAULTs?  ->  <now>,<latched>,<reading>
+ * e.g. "NONE,BRANCH,0.909": nothing tripped now, a fan branch tripped earlier.
+ * PENDING means no debounced reading yet since boot. */
+static int cmd_faults(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	char now_s[48], latched_s[48];
+
+	if (!query)
+		return 1;
+
+	printf("%s,%s,%.3f\n",
+		fault_ladder_str(st->fault_now, now_s, sizeof(now_s)),
+		fault_ladder_str(st->fault_latched, latched_s, sizeof(latched_s)),
+		st->fault_ratio);
+	return 0;
+}
+
+/* SYStem:FAULTs:CLEar  ->  drop latched faults that are no longer present.
+ * An active fault stays latched. */
+static int cmd_faults_clear(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (query)
+		return 1;
+
+	fault_ladder_request_clear();
+	return 0;
+}
+
+const struct cmd_t fault_commands[] = {
+	{ "CLEar",     3, NULL,              cmd_faults_clear },
+	{ 0, 0, 0, 0 }
+};
+#endif
+
 #if ONEWIRE_SUPPORT
 const struct cmd_t onewire_commands[] = {
 	{ "SENsors",   3, NULL,              cmd_onewire_sensors },
@@ -3038,6 +3073,9 @@ const struct cmd_t system_commands[] = {
 	{ "ECHO",      4, NULL,              cmd_echo },
 	{ "ERRor",     3, NULL,              cmd_err },
 	{ "FANS",      4, NULL,              cmd_fans },
+#if FAULT_LADDER_SUPPORT
+	{ "FAULTs",    5, fault_commands,    cmd_faults },
+#endif
 	{ "FLASH",     5, NULL,              cmd_flash },
 	{ "I2C",       3, i2c_commands,      cmd_i2c },
 	{ "LED",       3, NULL,              cmd_led },

@@ -260,6 +260,9 @@ static void setup()
 		adc_gpio_init(SENSOR1_READ_PIN);
 	if (SENSOR2_READ_PIN > 0)
 		adc_gpio_init(SENSOR2_READ_PIN);
+#if FAULT_LADDER_SUPPORT
+	fault_ladder_init();
+#endif
 
 	/* Setup GPIO pins... */
 	log_msg(LOG_NOTICE, "Initialize GPIO...");
@@ -328,7 +331,11 @@ static void clear_state(struct fanpico_state *s)
 		s->vpressure[i] = -1.0;
 		s->vhumidity[i] = -1.0;
 	}
-
+#if FAULT_LADDER_SUPPORT
+	s->fault_now = FAULT_LADDER_PENDING;
+	s->fault_latched = 0;
+	s->fault_ratio = 0.0;
+#endif
 }
 
 
@@ -397,6 +404,9 @@ static void core1_main()
 	absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(t_tacho, 0);
 	absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(t_poll_pwm, 0);
 	absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(t_set_outputs, 0);
+#if FAULT_LADDER_SUPPORT
+	absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(t_fault_ladder, 0);
+#endif
 	absolute_time_t t_last, t_now, t_config, t_state;
 	int onewire_delay = 5000;
 	int64_t max_delta = 0;
@@ -472,6 +482,12 @@ static void core1_main()
 				}
 			}
 		}
+
+#if FAULT_LADDER_SUPPORT
+		/* eFuse fault ladder (CUBIX K80) */
+		if (time_passed(&t_fault_ladder, FAULT_LADDER_INTERVAL_MS))
+			fault_ladder_update(state);
+#endif
 
 		/* Read 1-Wire temperature sensors */
 		if (config->onewire_active && onewire_delay > 0) {

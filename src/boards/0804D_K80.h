@@ -54,11 +54,11 @@
 
 /* Pins for temperature sensors */
 
-#define SENSOR1_READ_PIN  27  /* ADC1 / GPIO27 */
+#define SENSOR1_READ_PIN  -1  /* CUBIX K80: GPIO27 is the eFuse fault ladder (see FAULT_LADDER_PIN) */
 #define SENSOR2_READ_PIN  -1  /* CUBIX K80: GPIO28 is the dedicated 1-Wire bus (see ONEWIRE_PIN) */
 
-#define SENSOR1_READ_ADC  1  /* ADC1 / GPIO27 */
-#define SENSOR2_READ_ADC  1  /* CUBIX K80: never sample GPIO28; sensor2 mirrors ADC1 and is unused */
+#define SENSOR1_READ_ADC  ADC_TEMPERATURE_CHANNEL_NUM  /* CUBIX K80: unused; reads the chip sensor, never GPIO27 */
+#define SENSOR2_READ_ADC  ADC_TEMPERATURE_CHANNEL_NUM  /* CUBIX K80: unused; never sample GPIO28 (1-Wire) */
 #define SENSOR3_READ_ADC  ADC_TEMPERATURE_CHANNEL_NUM  /* Internal Temperature sensor */
 
 
@@ -92,6 +92,24 @@
  * longer than its vsensor timeout, reports the vsensor default_temp. */
 #define ONEWIRE_STALE_USES_DEFAULT 1
 #define CUBIX_K80_PROFILE 1
+
+/* CUBIX K80 (C13): eFuse fault ladder on GPIO27 / ADC1.
+ * The four fan-branch eFuse FLT outputs are wired-OR through R_BRANCH and
+ * the 12 V input eFuse FLT goes through R_INPUT. See fault_ladder_decode.h.
+ * Values are 1% resistors; the pull-up must come from the same 3.3 V rail
+ * that feeds ADC_VREF. Without the ladder fitted this profile reports a
+ * WIRING fault, by design. */
+#define FAULT_LADDER_SUPPORT          1
+#define FAULT_LADDER_PIN              27
+#define FAULT_LADDER_ADC              1
+#define FAULT_LADDER_R_PULLUP         2000.0f
+#define FAULT_LADDER_R_BASE           20000.0f
+#define FAULT_LADDER_R_BRANCH         2490.0f
+#define FAULT_LADDER_R_INPUT          4990.0f
+#define FAULT_LADDER_WINDOW_FRACTION  0.40f
+#define FAULT_LADDER_SAMPLES          16
+#define FAULT_LADDER_DEBOUNCE         3     /* consecutive identical readings */
+#define FAULT_LADDER_INTERVAL_MS      100
 
 #define OLED_DISPLAY 1
 #define LCD_DISPLAY 1

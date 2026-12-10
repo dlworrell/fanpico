@@ -140,6 +140,7 @@ add_executable(fanpico
   src/pwm.c
   src/tacho.c
   src/sensors.c
+  src/fault_ladder.c
   src/i2c.c
   src/onewire.c
   src/filters.c

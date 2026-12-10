@@ -36,6 +36,13 @@
 #error unknown board model
 #endif
 
+#ifndef FAULT_LADDER_SUPPORT
+#define FAULT_LADDER_SUPPORT 0
+#endif
+#if FAULT_LADDER_SUPPORT
+#include "fault_ladder_decode.h"
+#endif
+
 #define FAN_MAX_COUNT     8   /* Max number of Fan outputs on the board */
 #define MBFAN_MAX_COUNT   4   /* Max number of (Motherboard) Fan inputs on the board */
 #define SENSOR_MAX_COUNT  3   /* Max number of sensor inputs on the board */
@@ -390,6 +397,12 @@ struct fanpico_state {
 	float fan_duty_prev[FAN_MAX_COUNT];
 	float mbfan_freq[MBFAN_MAX_COUNT];
 	float mbfan_freq_prev[MBFAN_MAX_COUNT];
+#if FAULT_LADDER_SUPPORT
+	/* CUBIX K80 eFuse fault ladder (FAULT_LADDER_* bits) */
+	uint8_t fault_now;      /* debounced bits now present */
+	uint8_t fault_latched;  /* sticky until cleared, and only once gone */
+	float fault_ratio;      /* last averaged reading, fraction of VREF */
+#endif
 };
 
 /* Memory structure that persists over soft resets */
@@ -569,6 +582,14 @@ const char* filter2str(enum signal_filter_types source);
 void* filter_parse_args(enum signal_filter_types filter, char *args);
 char* filter_print_args(enum signal_filter_types filter, void *ctx);
 float filter(enum signal_filter_types filter, void *ctx, float input);
+
+#if FAULT_LADDER_SUPPORT
+/* fault_ladder.c */
+void fault_ladder_init();
+void fault_ladder_update(struct fanpico_state *state);
+void fault_ladder_request_clear();
+const char *fault_ladder_str(uint8_t bits, char *buf, size_t len);
+#endif
 
 /* sensors.c */
 double get_temperature(uint8_t input, const struct fanpico_config *config);
