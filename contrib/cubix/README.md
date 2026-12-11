@@ -32,6 +32,7 @@ is still required.
 | C25 | Grounding and power domains: one ground reference (USB, or floating with Wi-Fi), no bond to the Cubix; CUBIX fan-port findings; meter checks; SAFE-01 isolation requirement | `docs/` |
 | C21 | Wi-Fi module firmware (ESP32-C3, ESP-IDF v5.4): PPP server to the RP2350, outbound NAT, HTTPS/SSH forwards only from the allow-list with the client address kept, no direct route to 10.42.0.x; USB console | `wifi_module/`, `docs/` |
 | C06 | Fans at full speed from power-on: the K80 profiles keep every fan PWM output at 100% through the PWM set-up until the first `update_outputs()` (these fans stop at 0%); no low pulse in the pre-setup either | `src/pwm.c`, `src/fanpico.c`, `pwm_boot_sim.c`, `docs/` |
+| C07 | Status line for the K80 test kit's guard (llm.asm `scripts/k80/guard.sh`): `OK` twice a second while core1 is alive, no eFuse fault, every 1-Wire bus OK, every bound probe fresh and every populated fan at speed; `WAIT`/`WARN` while starting or debouncing; latched `FAULT <reasons>` | `src/k80_status.c`, `src/fanpico.c`, `k80_status_test.*`, `docs/` |
 
 `contrib/cubix/upstream/` holds a patch for upstream fanpico, prepared
 from C22: MQTT broker verification with an optional `SYS:MQTT:CA`. It
@@ -72,6 +73,10 @@ working. It needs the `step` and `step-ca` binaries (`STEP_BIN_DIR`).
 `src/pwm.c` on a model of the RP2350's GPIO and PWM hardware and checks
 that in the K80 profiles no fan output drops below 100% from reset to the
 first `update_outputs()` (C06).
+
+`contrib/cubix/k80_status_test.sh` (run by `run_tests.sh`) runs the real
+`src/k80_status.c` on simulated time and, with `K80_GUARD` set to llm.asm's
+`scripts/k80/guard.sh`, feeds its lines to the real guard in real time (C07).
 
 `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
 from datasheet values; it exits non-zero if a check fails.

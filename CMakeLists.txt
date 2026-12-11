@@ -141,6 +141,7 @@ add_executable(fanpico
   src/tacho.c
   src/sensors.c
   src/fault_ladder.c
+  src/k80_status.c
   src/i2c.c
   src/onewire.c
   src/onewire_multi.c

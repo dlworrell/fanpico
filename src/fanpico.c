@@ -43,6 +43,9 @@
 #include "command_util.h"
 #include "util_rp2.h"
 #include "psram.h"
+#if CUBIX_K80_PROFILE
+#include "k80_status.h"
+#endif
 
 
 #ifdef FANPICO_PSRAM_PIN
@@ -521,6 +524,9 @@ static void core1_main()
 			}
 		}
 		if (time_passed(&t_state, 500)) {
+#if CUBIX_K80_PROFILE
+			state->k80_core1_time = get_absolute_time();   /* C07 */
+#endif
 			/* Attempt to update system state on core0 */
 			if (mutex_enter_timeout_us(state_mutex, 100)) {
 				memcpy(&transfer_state, state, sizeof(transfer_state));
@@ -534,10 +540,105 @@ static void core1_main()
 }
 
 
+#if CUBIX_K80_PROFILE
+/* C07: the status line that llm.asm's scripts/k80/guard.sh reads (see
+   k80_status.h). Runs on core0 every K80_STATUS_PERIOD_MS. */
+static struct k80_status k80_st;
+
+static uint32_t k80_age_ms(absolute_time_t t, absolute_time_t now)
+{
+	int64_t ms = absolute_time_diff_us(t, now) / 1000;
+	return ms < 0 ? 0 : (ms > 0x7fffffff ? 0x7fffffff : (uint32_t)ms);
+}
+
+static void k80_status_send(void)
+{
+	const struct fanpico_state *s = fanpico_state;
+	absolute_time_t now = get_absolute_time();
+	struct k80_inputs in;
+	char line[K80_LINE_MAX];
+#if FAULT_LADDER_SUPPORT
+	char efs[48];
+#endif
+
+	memset(&in, 0, sizeof(in));
+	update_system_state();
+	in.now_ms = to_ms_since_boot(now);
+	in.core1_age_ms = k80_age_ms(s->k80_core1_time, now);
+#if FAULT_LADDER_SUPPORT
+	in.efuse_supported = true;
+	in.efuse_latched = s->fault_latched;
+	in.efuse_str = fault_ladder_str(s->fault_latched, efs, sizeof(efs));
+#endif
+	in.n_fans = FAN_COUNT < K80_MAX_FANS ? FAN_COUNT : K80_MAX_FANS;
+	in.populated = K80_STATUS_FANS;
+	for (int i = 0; i < in.n_fans; i++) {
+		uint8_t f = cfg->fans[i].rpm_factor ? cfg->fans[i].rpm_factor : 2;
+		in.duty[i] = s->fan_duty[i];
+		in.rpm[i] = s->fan_freq[i] * 60.0f / f;
+	}
+#if ONEWIRE_SUPPORT
+#if ONEWIRE_BUS_COUNT > 1
+	in.n_buses = ONEWIRE_BUS_COUNT;
+	for (int b = 0; b < ONEWIRE_BUS_COUNT; b++) {
+		uint st = ONEWIRE_BUS_OFF;
+		onewire_bus_info(b, NULL, &st, NULL, NULL);
+		in.bus_ok[b] = (st == ONEWIRE_BUS_OK);
+		in.bus_str[b] = onewire_bus_status_str(st);
+	}
+#endif
+	for (int v = 0; v < VSENSOR_COUNT && in.n_probes < K80_MAX_PROBES; v++) {
+		const struct vsensor_input *vs = &cfg->vsensors[v];
+		int idx = -1;
+
+		if (vs->mode != VSMODE_ONEWIRE)
+			continue;
+#if ONEWIRE_BUS_COUNT > 1
+		idx = onewire_slot_of(vs->onewire_addr);
+#else
+		for (int j = 0; j < ONEWIRE_MAX_COUNT; j++) {
+			uint64_t a = onewire_address(j);
+			if (!a)
+				break;
+			if (a == vs->onewire_addr) {
+				idx = j;
+				break;
+			}
+		}
+#endif
+		in.probe_vsensor[in.n_probes] = v + 1;
+		if (idx < 0) {
+			in.probe_state[in.n_probes] = K80_PROBE_MISSING;
+		} else {
+			/* never read, or older than this vsensor's timeout (as in
+			   sensors.c; 10 s if no timeout is set) */
+			int32_t limit = vs->timeout > 0 ? vs->timeout : 10;
+			absolute_time_t t = s->onewire_temp_updated[idx];
+			in.probe_state[in.n_probes] =
+				(to_us_since_boot(t) == 0 || k80_age_ms(t, now) / 1000 > (uint32_t)limit)
+				? K80_PROBE_STALE : K80_PROBE_FRESH;
+		}
+		in.n_probes++;
+	}
+#endif
+	k80_status_step(&k80_st, &in, line, sizeof(line));
+	printf("%s\n", line);
+}
+
+void k80_status_request_clear()
+{
+	k80_status_clear(&k80_st);
+}
+#endif
+
+
 int main()
 {
 	absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(t_led, 0);
 	absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(t_network, 0);
+#if CUBIX_K80_PROFILE
+	absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(t_k80_status, 0);
+#endif
 	absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(t_watchdog, 0);
 	absolute_time_t t_now, t_last, t_display, t_ram, t_i2c_temp, t_led_start;
 	uint8_t led_state = 0;
@@ -646,6 +747,11 @@ int main()
 			i2c_temp_delay = i2c_read_temps((struct fanpico_config*)cfg);
 			//log_msg(LOG_DEBUG, "I2C sensor poll end");
 		}
+
+#if CUBIX_K80_PROFILE
+		if (time_passed(&t_k80_status, K80_STATUS_PERIOD_MS))
+			k80_status_send();   /* C07 */
+#endif
 
 		/* Process any (user) input */
 		while ((c = getchar_timeout_us(0)) != PICO_ERROR_TIMEOUT) {

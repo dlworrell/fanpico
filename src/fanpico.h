@@ -408,6 +408,11 @@ struct fanpico_state {
 	uint8_t fault_latched;  /* sticky until cleared, and only once gone */
 	float fault_ratio;      /* last averaged reading, fraction of VREF */
 #endif
+#if CUBIX_K80_PROFILE
+	/* C07: when core1 last published this state; core0 stops sending OK
+	   if it gets old (core1 stalled) */
+	absolute_time_t k80_core1_time;
+#endif
 };
 
 /* Memory structure that persists over soft resets */
@@ -624,6 +629,8 @@ double calculate_pwm_duty(struct fanpico_state *state, const struct fanpico_conf
 /* C06: fan duty from power-on until the first update_outputs() */
 #define FAN_BOOT_DUTY 100.0f
 void boot_pwm_outputs();
+/* C07: status line for the test kit's guard (fanpico.c, k80_status.c) */
+void k80_status_request_clear();
 #endif
 
 /* filters.c */

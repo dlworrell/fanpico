@@ -3241,6 +3241,9 @@ static int cmd_faults_clear(const char *cmd, const char *args, int query, struct
 		return 1;
 
 	fault_ladder_request_clear();
+#if CUBIX_K80_PROFILE
+	k80_status_request_clear();   /* C07: and a latched FAULT line */
+#endif
 	return 0;
 }
 

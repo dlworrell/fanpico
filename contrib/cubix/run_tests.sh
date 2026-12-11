@@ -37,6 +37,9 @@
 # 13. pwm_boot_test:    C06: the real src/pwm.c on a model of the RP2350's
 #    GPIO and PWM hardware: in the K80 profiles no fan output drops below
 #    100% from reset to the first update_outputs().
+# 14. k80_status_test:  C07: the status line for the K80 test kit's guard,
+#    on simulated time; with K80_GUARD=<llm.asm>/scripts/k80/guard.sh also
+#    against the real guard in real time (about 35 s; skipped otherwise).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../src
@@ -94,3 +97,5 @@ $CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign
 "$here/wifi_module/test/nat/run.sh"
 
 "$here/pwm_boot_test.sh"
+
+"$here/k80_status_test.sh"
