@@ -10,3 +10,4 @@ named below; the result matches the branch commit exactly.
 | `C19-secure-services.patch` | `19a10ed` (C18 patch file) | `30b6435` (C19) |
 | `C20-https-certificate.patch` | `5571523` (C19 patch file) | `6bb9d0c` (C20) |
 | `C22-mqtt-broker-verification.patch` | `7df09ef` (C20 patch file) | `2a97497` (C22) |
+| `C23-certificate-renewal.patch` | `69e9c0f` (upstream patch package) | `43bbc31` (C23) |
