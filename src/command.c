@@ -2168,6 +2168,24 @@ static int cmd_tls_cert(const char *cmd, const char *args, int query, struct pre
 	free(buf);
 	return res;
 }
+#if NETLINK_PPP
+/* SYStem:TLS:CSR?  ->  certificate signing request (PEM) for the device's
+ * HTTPS key, to get a certificate from a provider (CUBIX K80, C20) */
+static int cmd_tls_csr(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (!query)
+		return 1;
+	return (tls_print_csr() ? 2 : 0);
+}
+
+/* SYStem:TLS:STATus?  ->  issuer, type, validity, fingerprint, key match */
+static int cmd_tls_status(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (!query)
+		return 1;
+	return (tls_print_status() ? 2 : 0);
+}
+#endif
 #endif /* TLS_SUPPORT */
 
 static int cmd_ssh_auth(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
@@ -3023,7 +3041,13 @@ const struct cmd_t telnet_commands[] = {
 const struct cmd_t tls_commands[] = {
 #if TLS_SUPPORT
 	{ "CERT",      4, NULL,              cmd_tls_cert },
+#if NETLINK_PPP
+	{ "CSR",       3, NULL,              cmd_tls_csr },
+#endif
 	{ "PKEY",      4, NULL,              cmd_tls_pkey },
+#if NETLINK_PPP
+	{ "STATus",    4, NULL,              cmd_tls_status },
+#endif
 #endif
 	{ 0, 0, 0, 0 }
 };

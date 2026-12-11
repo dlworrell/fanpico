@@ -584,6 +584,13 @@ int i2c_read_temps(struct fanpico_config *config);
 int read_pem_file(char *buf, uint32_t size, uint32_t timeout, bool append);
 #ifdef WIFI_SUPPORT
 struct altcp_tls_config* tls_server_config();
+#if NETLINK_PPP
+/* tls_cert.c (CUBIX K80, C20) */
+int tls_ensure_server_cert(void);
+int tls_check_pair(void);
+int tls_print_csr(void);
+int tls_print_status(void);
+#endif
 #endif
 
 /* pwm.c */

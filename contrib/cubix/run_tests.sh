@@ -15,6 +15,9 @@
 # 7. sshd_sim:          the real src/sshd.c and src/ssh_util.c (netlink build):
 #    host keys made on first boot, public-key login only, compiled beside
 #    stubs_sshd/.
+# 8. tls_test:          the real src/tls_cert.c on the real mbedTLS: first-boot
+#    self-signed certificate, CSR, provider certificate, checked with
+#    OpenSSL (needs PICO_SDK_PATH and openssl, skipped otherwise).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../src
@@ -60,3 +63,5 @@ $CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign
 "$sd/sshd_sim"
 
 "$here/netlink_test/build.sh"
+
+"$here/tls_test/run.sh"

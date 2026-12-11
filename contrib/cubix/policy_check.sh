@@ -22,7 +22,8 @@ for s in httpd_init telnet_server_init telnet_server_start telnetserver_init \
 		echo "ok    $s absent"
 	fi
 done
-for s in httpd_inits ssh_ensure_host_keys netlink_lwip_lock netlink_init; do
+for s in httpd_inits ssh_ensure_host_keys tls_ensure_server_cert tls_check_pair \
+         netlink_lwip_lock netlink_init; do
 	if grep -qx "$s" "$syms"; then
 		echo "ok    $s present"
 	else

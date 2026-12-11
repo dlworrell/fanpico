@@ -73,3 +73,13 @@
 #define MBEDTLS_DEBUG_C
 #endif
 
+#if NETLINK_PPP
+/* CUBIX K80 (C20): make the HTTPS key, a self-signed certificate and
+ * certificate signing requests on the device (tls_cert.c) */
+#define MBEDTLS_PK_WRITE_C
+#define MBEDTLS_PEM_WRITE_C
+#define MBEDTLS_X509_CREATE_C
+#define MBEDTLS_X509_CRT_WRITE_C
+#define MBEDTLS_X509_CSR_WRITE_C
+#endif
+

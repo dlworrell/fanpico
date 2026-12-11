@@ -9,8 +9,8 @@
    Security policy, enforced here and in sshd.c / mqtt.c whatever the
    configuration says:
    - HTTPS only. The status pages are read-only. Plain HTTP is never
-     started, and HTTPS needs a certificate and key in flash
-     (SYS:TLS:CERT, SYS:TLS:PKEY).
+     started. First boot makes a self-signed certificate; a provider's
+     certificate can replace it (tls_cert.c).
    - SSH: public-key login only, always required; host keys are created on
      first boot. Changes to settings are made over SSH (or USB).
    - Telnet is removed entirely: no server, no SYS:TELNET commands. SNMP
@@ -76,9 +76,18 @@ static void start_https(void)
 
 	if (cfg->https_port > 0)
 		fanpico_https_server_port = cfg->https_port;
+	/* C20: first boot makes a key and a self-signed certificate */
+	if (tls_ensure_server_cert() < 0) {
+		log_msg(LOG_ERR, "HTTPS not started: no usable certificate");
+		return;
+	}
+	if (tls_check_pair() != 0) {
+		log_msg(LOG_ERR, "HTTPS not started: certificate does not match the"
+			" private key (see SYS:TLS:STATUS?)");
+		return;
+	}
 	if (!(tls_config = tls_server_config())) {
-		log_msg(LOG_ERR, "HTTPS not started: no TLS certificate and key"
-			" (load them with SYS:TLS:CERT and SYS:TLS:PKEY)");
+		log_msg(LOG_ERR, "HTTPS not started: TLS setup failed");
 		return;
 	}
 	httpd_inits(tls_config);

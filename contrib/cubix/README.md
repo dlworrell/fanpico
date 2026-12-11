@@ -25,6 +25,7 @@ is still required.
 | C17 | Rev 6: floating external 12 V supply instead of a USB isolator, input eFuse at about 7 A, eFuse fault budget | `efuse_budget.py`, `bom/`, `docs/` |
 | C18 | PPP link to an external Wi-Fi module on UART0 (GP28/GP29), `SYS:NETLINK?`; heartbeat reservation moves to GP26 | `src/netlink*`, `netlink_test/`, `docs/` |
 | C19 | HTTPS, SSH and MQTT over the link: HTTPS only, SSH keys only with host keys made on first boot, Telnet removed, MQTT publish-only over TLS | `src/network_netlink.c`, `src/sshd.c`, `sshd_sim.c`, `policy_check.sh`, `docs/` |
+| C20 | HTTPS certificate: self-signed on first boot; `SYS:TLS:CSR?` for a provider's certificate; `SYS:TLS:STATUS?` | `src/tls_cert.c`, `tls_test/`, `docs/` |
 
 ## Tests
 
@@ -43,6 +44,10 @@ and is skipped without it; `run_tests.sh` calls it last.
 build's SSH rules on the real `src/sshd.c` and `src/ssh_util.c`.
 `contrib/cubix/policy_check.sh <fanpico.elf>` checks a built 0400Z_K80
 image for code that must not be in it (plain HTTP, Telnet, SNMP).
+
+`contrib/cubix/tls_test/run.sh` (run by `run_tests.sh`) runs the real
+`src/tls_cert.c` on the real mbedTLS and checks the certificates and CSRs
+with OpenSSL. It needs `PICO_SDK_PATH` and `openssl`.
 
 `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
 from datasheet values; it exits non-zero if a check fails.

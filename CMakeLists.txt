@@ -262,6 +262,7 @@ if (FANPICO_BOARD STREQUAL "0400Z_K80")
     src/netlink_ppp.c
     src/netlink_rp2.c
     src/network_netlink.c
+    src/tls_cert.c
     src/syslog.c
     src/httpd.c
     src/mqtt.c
@@ -270,6 +271,9 @@ if (FANPICO_BOARD STREQUAL "0400Z_K80")
     src/util_net.c
     libs/pico-telnetd/src/utils.c
     libs/pico-telnetd/src/sha512crypt.c
+    # C20: certificate writing needs this mbedTLS 3 file, which the SDK's
+    # pico_mbedtls source list does not include
+    ${PICO_MBEDTLS_PATH}/library/x509write.c
     )
   target_link_libraries(fanpico PRIVATE
     pico_lwip_core
