@@ -1,0 +1,2364 @@
+From 7fd1239815df794dee76682cb1838ad061b3f64a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 19:58:09 +0000
+Subject: [PATCH] CUBIX K80 C21: Wi-Fi module firmware (ESP32-C3, ESP-IDF v5.4)
+
+The other end of the C18 link: an ESP-IDF application for an ESP32-C3
+that joins Wi-Fi as a station and gives the RP2350 its network.
+
+- PPP server on UART1 (460800 baud): 10.42.0.2 and the module's Wi-Fi
+  DNS server for the RP2350; LCP echo every 5 s, re-listen after the
+  RP2350 goes away.
+- Outbound NAT (esp-lwip NAPT) for the RP2350's DNS, SNTP, MQTT and
+  step-ca traffic.
+- Inbound TCP forwards only to the RP2350's HTTPS (443) and SSH (22),
+  only from allow-listed sources, destination-only rewrite so the
+  RP2350 sees the client's address (C19).
+- Filter hook (runs before NAT in ip4_input): drops TCP to forwarded
+  ports from non-allow-listed sources, and anything from Wi-Fi addressed
+  into 10.42.0.0/24 - with IP forwarding on (NAT needs it) a LAN host
+  could otherwise route straight to the RP2350 on any port.
+- USB console only (status/show/wifi/allow/forward/save/reboot), NVS
+  storage; defaults forward nothing in. No TLS or SSH keys on the module.
+- Works around esp-lwip's ip_portmap_add leaving duplicate entries.
+
+Tests: module_core 28/28; NAT test 25/25 with esp-lwip built natively
+running the firmware's module_net.c/module_core.c between the RP2350's
+real C18 PPP client and a LAN host (allow-list, address kept, port 80
+refused, direct route blocked incl. UDP, outbound TCP/UDP NAT'd, live
+allow-list change, RP2350 restart and power-off). Mutations: no filter
+7 failures, no link-subnet rule 1, no NAT 11, no re-listen 2.
+
+Firmware builds with ESP-IDF v5.4.2 for esp32c3 with 0 warnings
+(849,824-byte image, 19% partition free); the hook is inside lwIP's
+ip4_input. run_tests.sh exits 0 (216 ok). Not run on hardware; module
+power (ESP32-C3 transmit peaks vs C17's 0.3 A) still to check.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J5U3mq5doTkYEitckSgG6K
+---
+ contrib/cubix/README.md                       |   1 +
+ .../cubix/docs/C21-Wi-Fi-Module-Firmware.md   | 160 ++++++++++
+ contrib/cubix/run_tests.sh                    |  11 +
+ contrib/cubix/wifi_module/CMakeLists.txt      |  11 +
+ contrib/cubix/wifi_module/README.md           |  84 ++++++
+ contrib/cubix/wifi_module/main/CMakeLists.txt |   4 +
+ .../cubix/wifi_module/main/Kconfig.projbuild  |  19 ++
+ contrib/cubix/wifi_module/main/main.c         | 275 ++++++++++++++++++
+ contrib/cubix/wifi_module/main/module_core.c  | 271 +++++++++++++++++
+ contrib/cubix/wifi_module/main/module_core.h  | 103 +++++++
+ contrib/cubix/wifi_module/main/module_hooks.h |  17 ++
+ contrib/cubix/wifi_module/main/module_net.c   | 204 +++++++++++++
+ contrib/cubix/wifi_module/main/module_net.h   |  53 ++++
+ contrib/cubix/wifi_module/sdkconfig.defaults  |  16 +
+ contrib/cubix/wifi_module/test/core_test.c    |  91 ++++++
+ contrib/cubix/wifi_module/test/nat/driver.c   | 219 ++++++++++++++
+ .../wifi_module/test/nat/lan_inc/lwipopts.h   |  22 ++
+ contrib/cubix/wifi_module/test/nat/lan_sim.c  |  56 ++++
+ .../test/nat/module_inc/lwipopts.h            |  42 +++
+ .../cubix/wifi_module/test/nat/module_sim.c   |  81 ++++++
+ contrib/cubix/wifi_module/test/nat/rp_sim.c   |  83 ++++++
+ contrib/cubix/wifi_module/test/nat/run.sh     |  60 ++++
+ .../cubix/wifi_module/test/nat/sim_common.h   | 223 ++++++++++++++
+ contrib/cubix/wifi_module/test/run_core.sh    |  10 +
+ 24 files changed, 2116 insertions(+)
+ create mode 100644 contrib/cubix/docs/C21-Wi-Fi-Module-Firmware.md
+ create mode 100644 contrib/cubix/wifi_module/CMakeLists.txt
+ create mode 100644 contrib/cubix/wifi_module/README.md
+ create mode 100644 contrib/cubix/wifi_module/main/CMakeLists.txt
+ create mode 100644 contrib/cubix/wifi_module/main/Kconfig.projbuild
+ create mode 100644 contrib/cubix/wifi_module/main/main.c
+ create mode 100644 contrib/cubix/wifi_module/main/module_core.c
+ create mode 100644 contrib/cubix/wifi_module/main/module_core.h
+ create mode 100644 contrib/cubix/wifi_module/main/module_hooks.h
+ create mode 100644 contrib/cubix/wifi_module/main/module_net.c
+ create mode 100644 contrib/cubix/wifi_module/main/module_net.h
+ create mode 100644 contrib/cubix/wifi_module/sdkconfig.defaults
+ create mode 100644 contrib/cubix/wifi_module/test/core_test.c
+ create mode 100644 contrib/cubix/wifi_module/test/nat/driver.c
+ create mode 100644 contrib/cubix/wifi_module/test/nat/lan_inc/lwipopts.h
+ create mode 100644 contrib/cubix/wifi_module/test/nat/lan_sim.c
+ create mode 100644 contrib/cubix/wifi_module/test/nat/module_inc/lwipopts.h
+ create mode 100644 contrib/cubix/wifi_module/test/nat/module_sim.c
+ create mode 100644 contrib/cubix/wifi_module/test/nat/rp_sim.c
+ create mode 100755 contrib/cubix/wifi_module/test/nat/run.sh
+ create mode 100644 contrib/cubix/wifi_module/test/nat/sim_common.h
+ create mode 100755 contrib/cubix/wifi_module/test/run_core.sh
+
+diff --git a/contrib/cubix/README.md b/contrib/cubix/README.md
+index 318771b..75ea9ef 100644
+--- a/contrib/cubix/README.md
++++ b/contrib/cubix/README.md
+@@ -30,6 +30,7 @@ is still required.
+ | C23 | HTTPS certificate renewal from step-ca, renew-only: mutual-TLS renewal at half-life with back-off, new certificate for new handshakes without restarting HTTPS, RAM only; `SYS:TLS:RENEW:*` | `src/tls_renew.c`, `renew_test/`, `docs/` |
+ | C24 | Renewal survives reboots and outages: each renewed certificate saved to flash; an expired one renewed with a token signed by the same key (step-ca `allowRenewalAfterExpiry`) | `src/tls_renew.c`, `renew_test/`, `docs/` |
+ | C25 | Grounding and power domains: one ground reference (USB, or floating with Wi-Fi), no bond to the Cubix; CUBIX fan-port findings; meter checks; SAFE-01 isolation requirement | `docs/` |
++| C21 | Wi-Fi module firmware (ESP32-C3, ESP-IDF v5.4): PPP server to the RP2350, outbound NAT, HTTPS/SSH forwards only from the allow-list with the client address kept, no direct route to 10.42.0.x; USB console | `wifi_module/`, `docs/` |
+ 
+ `contrib/cubix/upstream/` holds a patch for upstream fanpico, prepared
+ from C22: MQTT broker verification with an optional `SYS:MQTT:CA`. It
+diff --git a/contrib/cubix/docs/C21-Wi-Fi-Module-Firmware.md b/contrib/cubix/docs/C21-Wi-Fi-Module-Firmware.md
+new file mode 100644
+index 0000000..786e82f
+--- /dev/null
++++ b/contrib/cubix/docs/C21-Wi-Fi-Module-Firmware.md
+@@ -0,0 +1,160 @@
++# C21: Wi-Fi module firmware (ESP32-C3)
++
++CUBIX four-K80 cooling controller, iteration C21. Draft, 2026-12-11.
++**Not flashed or built into hardware.** SAFE-01 (the independent power
++cutoff) is still required and is not affected by anything here.
++
++C18 gave the RP2350 an IP link over a serial line, and C19, C20, C22–C24
++put HTTPS, SSH, MQTT and certificate renewal on it. C21 is the other end:
++firmware for the Wi-Fi module. (Earlier notes call this step C20; the
++numbers moved when the certificate work came first.)
++
++## Choices
++
++- **Chip: ESP32-C3.**
++  - Its built-in USB serial port carries the module's console, so UART1
++    is free for the PPP link.
++  - Small boards exist, for example the Seeed XIAO ESP32C3.
++  - The code is plain ESP-IDF and should also build for other ESP32
++    chips, but only the C3 build was made.
++- **ESP-IDF v5.4.2:** its lwIP (esp-lwip) has NAT and port mapping built
++  in, and a PPP server mode.
++- **The module only routes.** It terminates no connection for the RP2350
++  and holds no TLS or SSH key, as C18 required.
++
++## What the firmware does
++
++Code: `contrib/cubix/wifi_module/` (see its README for wiring, building,
++flashing and the console).
++
++| Part | What it does |
++|---|---|
++| PPP server (UART1, 460800 baud) | Gives the RP2350 10.42.0.2 and the module's Wi-Fi DNS server; no PPP authentication. LCP echo every 5 s: a powered-off RP2350 is noticed (estimated 25–30 s: three missed 5 s echoes, then two 6 s Terminate-Requests; about 15 s with the test's 1 s echoes), and the module then waits for it to dial again |
++| Outbound NAT | The RP2350's DNS, SNTP, MQTT and step-ca traffic leaves with the module's Wi-Fi address |
++| Inbound forwards | TCP only, to the RP2350's HTTPS (443) and SSH (22) only, from allow-listed sources only. The client's address is kept (C19's SSH allow-list needs it) |
++| Filter | An lwIP input hook that runs before NAT. It drops TCP to a forwarded port from anyone not allow-listed, and **anything addressed into 10.42.0.0/24** |
++| Configuration | USB console only: `status`, `show`, `wifi`, `allow`, `forward`, `save`, `reboot`. Kept in NVS. The defaults forward nothing in (empty allow-list) |
++
++Files:
++
++| File | Role |
++|---|---|
++| `main/module_core.c/.h` | Allow-list, forwards, filter decision, config validation, console parser. Plain C, unit-tested |
++| `main/module_net.c/.h` | PPP server, NAT, port maps, filter hook. lwIP raw API only, so the same file runs in the firmware and the host test |
++| `main/main.c` | ESP-IDF: Wi-Fi station with reconnect back-off, UART1, NVS, USB console. lwIP calls go through `tcpip_callback`; the console edits a copy of the settings, swapped in inside the lwIP thread |
++| `main/module_hooks.h`, `CMakeLists.txt` | Injects the filter hook into ESP-IDF's lwIP, the way ESP-IDF's own vlan example does |
++| `sdkconfig.defaults`, `main/Kconfig.projbuild` | ESP32-C3, USB console, PPP server, IP forwarding, NAT, port maps, LCP echo; pins and baud rate |
++
++## Found while building it
++
++1. **A direct route around the forwards.**
++   - NAT in esp-lwip needs IP forwarding turned on. A LAN host could then
++     add a route to 10.42.0.0/24 through the module and reach the RP2350
++     on any port, past the allow-list.
++   - TCP happened to fail, because the RP2350's reply gets NATed and the
++     handshake breaks. But the SYN still arrives, and **UDP gets
++     through**.
++   - The filter now drops everything from Wi-Fi addressed into the link
++     subnet. The test checks it with UDP; without the rule that check
++     fails.
++2. **esp-lwip's `ip_portmap_add` can create duplicates.** When a mapping
++   for the port already exists, it updates it and then keeps looking for
++   a free slot. Re-adding the forwards on every Wi-Fi reconnect would
++   slowly fill the table. The module removes every copy before adding.
++3. **LCP echo is off by default in ESP-IDF.** The module would never
++   notice a powered-off RP2350. It's now on: 5 s, 3 misses.
++4. **Order matters:** NAT can only be enabled while the PPP interface is
++   up, and enabling it sets up the port-map table. So the forwards are
++   (re)applied after the link is up and the Wi-Fi address is known,
++   never before.
++
++These are from reading esp-lwip's source (`ip4.c`, `ip4_napt.c` in
++ESP-IDF v5.4.2), not assumptions; the hook runs before NAT in
++`ip4_input()`.
++
++## Tests
++
++### `test/run_core.sh`: 28/28
++
++Allow-list parsing (host bits, bad octets and prefixes rejected), matching,
++the filter rules (including the link-subnet rule), forwards (only to 443
++and 22, no duplicates, at most 4), console commands (password never shown,
++short Wi-Fi passwords refused), and validation of saved settings.
++
++### `test/nat/run.sh`: 25/25
++
++Three programs talk over socketpairs:
++- **RP2350:** the firmware's real C18 PPP client on upstream lwIP, with
++  listeners on 443, 22 and 80.
++- **Module:** esp-lwip (ESP-IDF's own lwIP, built natively with the
++  firmware's NAT, port-map and PPP-server options and its filter hook),
++  running the firmware's `module_net.c` and `module_core.c`.
++- **LAN host:** can change its address to play an allowed or a refused
++  client.
++
++| Area | Checks |
++|---|---|
++| Link up, 10.42.0.2 assigned, the module's DNS server passed on | 2 |
++| HTTPS and SSH from an allow-listed client reach the RP2350, which sees the client's real address | 3 |
++| From a client not on the allow-list: no answer, the RP2350 never sees it, the filter counted the drops | 4 |
++| Port 80 (not forwarded) refused, the RP2350's listener never reached | 2 |
++| Routing straight to 10.42.0.2: TCP on 80 and 443 blocked, UDP never arrives | 3 |
++| The RP2350's outbound TCP and UDP work and are NATed | 3 |
++| An allow-list change works at once (old client out, new client in); forwarding port 80 refused | 3 |
++| RP2350 restarts at once: link back, forward works | 2 |
++| RP2350 off: the module notices; RP2350 back: link and forward work | 3 |
++
++**Mutation checks** (each change made to `module_net.c`, test run):
++
++| Mutation | Failed checks |
++|---|---|
++| Filter hook does nothing | 7 |
++| Link-subnet rule removed | 1 (the UDP check) |
++| NAT not enabled on the PPP link | 11 |
++| No re-listen after the link dies | 2 (the power-off phase) |
++
++The last two were missed by the first version of the test. The UDP check
++and the power-off phase were added to catch them.
++
++### Firmware build
++
++ESP-IDF v5.4.2 with its RISC-V toolchain (GCC 14.2), both from Espressif's
++download server.
++
++| Result | |
++|---|---|
++| Warnings | **0** in the whole build |
++| Image | `cubix_wifi_module.bin`, 849,824 bytes; 19% of the app partition free |
++| SHA-256 | `e067e466…7ab671` |
++| Checked in the image | lwIP's `ip4_input` calls the filter hook; NAT, port maps and the PPP server are linked in; `sdkconfig` has NAT, PPP server and LCP echo set |
++
++### `run_tests.sh`
++
++Steps 11 (core) and 12 (NAT) added. Result: exit code 0, 216 "ok" lines.
++
++## Not tested, and limits
++
++- **No hardware.** Not tested on real Wi-Fi, a real UART, the USB
++  console, NVS storage, or the Wi-Fi reconnect logic. The ESP-IDF glue
++  (`main.c`) is only compile-checked.
++- **Power:** the ESP32-C3 draws peaks of roughly 350 mA at 3.3 V while
++  transmitting (Espressif's datasheet figures). C17's budget allowed
++  0.3 A for the logic and the module together. **Check the board's 5 V
++  regulator and the module's own regulator against these peaks** before
++  relying on it.
++- **The Wi-Fi password is stored in flash unencrypted.** The ESP32-C3 can
++  encrypt flash and NVS, but turning that on burns eFuses for good, so
++  it's left as the owner's decision.
++- **IPv4 only.** PPP is set up without IPv6.
++- **Allow-list by source address only.** On a shared Wi-Fi network,
++  addresses can be spoofed on the local segment. The real protection is
++  still TLS and SSH keys on the RP2350; the allow-list only narrows who
++  can try.
++- **BOM:** the module row is still to be added (with the power check
++  above).
++
++## Next
++
++Still open: C06 (fans at 0% during boot), C07 (`OK`/`FAULT` line), the
++GP26 heartbeat, SAFE-01, the module BOM row and power check, and the
++hardware items in the session log.
+diff --git a/contrib/cubix/run_tests.sh b/contrib/cubix/run_tests.sh
+index a850807..bd6cf28 100755
+--- a/contrib/cubix/run_tests.sh
++++ b/contrib/cubix/run_tests.sh
+@@ -27,6 +27,13 @@
+ #    flash and served after a reboot, and an expired certificate is renewed
+ #    with a token when step-ca allows it (needs step and step-ca, skipped
+ #    otherwise).
++# 11. wifi_module core:  the Wi-Fi module's allow-list, forwards and console
++#    parser (C21).
++# 12. wifi_module NAT:   the module's real network code on esp-lwip, between
++#    the RP2350's real PPP client and a LAN host: forwards only from the
++#    allow-list with the client's address kept, NAT out, no direct route
++#    to the RP2350, recovery after restarts (needs IDF_PATH for esp-lwip,
++#    skipped otherwise).
+ set -e
+ here=$(cd "$(dirname "$0")" && pwd)
+ src=$here/../../src
+@@ -78,3 +85,7 @@ $CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign
+ "$here/mqtt_tls_test/run.sh"
+ 
+ "$here/renew_test/run.sh"
++
++"$here/wifi_module/test/run_core.sh"
++
++"$here/wifi_module/test/nat/run.sh"
+diff --git a/contrib/cubix/wifi_module/CMakeLists.txt b/contrib/cubix/wifi_module/CMakeLists.txt
+new file mode 100644
+index 0000000..81e7ff2
+--- /dev/null
++++ b/contrib/cubix/wifi_module/CMakeLists.txt
+@@ -0,0 +1,11 @@
++# CUBIX K80 Wi-Fi module firmware (C21), ESP-IDF v5.4, ESP32-C3
++# SPDX-License-Identifier: GPL-3.0-or-later
++cmake_minimum_required(VERSION 3.16)
++include($ENV{IDF_PATH}/tools/cmake/project.cmake)
++project(cubix_wifi_module)
++
++# The allow-list filter runs as an lwIP input hook (main/module_hooks.h),
++# injected into ESP-IDF's lwIP the way ESP-IDF's vlan_support example does.
++idf_component_get_property(lwip lwip COMPONENT_LIB)
++target_compile_options(${lwip} PRIVATE "-I${PROJECT_DIR}/main")
++target_compile_definitions(${lwip} PRIVATE "-DESP_IDF_LWIP_HOOK_FILENAME=\"module_hooks.h\"")
+diff --git a/contrib/cubix/wifi_module/README.md b/contrib/cubix/wifi_module/README.md
+new file mode 100644
+index 0000000..7137c2c
+--- /dev/null
++++ b/contrib/cubix/wifi_module/README.md
+@@ -0,0 +1,84 @@
++# CUBIX K80 Wi-Fi module firmware (C21)
++
++ESP-IDF v5.4 application for an **ESP32-C3** module (for example a Seeed
++XIAO ESP32C3). It joins Wi-Fi as a station and gives the RP2350 controller
++its network over a serial PPP link (C18).
++
++```
++ browser / ssh            MQTT broker, step-ca, SNTP, DNS
++        |  in: HTTPS, SSH          ^  out: NAT
++     Wi-Fi network                 |
++        |                          |
++   ESP32-C3 module: PPP server, NAT, forwards, allow-list
++        |  UART1, 460800 baud, PPP (10.42.0.1 <-> 10.42.0.2)
++   RP2350-Zero controller (TLS and SSH keys stay here)
++```
++
++## What it does
++
++- **PPP server** on UART1 towards the RP2350. It gives the RP2350
++  10.42.0.2 and its own Wi-Fi DNS server, and has no PPP authentication
++  (the UART wires are the trust boundary). It sends LCP echoes every 5 s,
++  notices a powered-off RP2350, and waits for it to dial again.
++- **Outbound NAT** for everything the RP2350 starts (DNS, SNTP, MQTT,
++  step-ca), using esp-lwip's NAPT.
++- **Inbound forwards: TCP only, to the RP2350's HTTPS (443) and SSH (22)
++  only, from allow-listed addresses only.** Forwarding rewrites only the
++  destination, so the RP2350 sees the client's real address and its own
++  SSH allow-list keeps working (C19).
++- **No direct route to the RP2350.** NAT needs IP forwarding, which would
++  let a LAN host route straight to 10.42.0.2 on any port. Anything from
++  Wi-Fi addressed into 10.42.0.0/24 is dropped.
++- **No network service of its own.** Configuration is over the USB
++  console only. The module holds the Wi-Fi password but **no TLS or SSH
++  keys**: HTTPS and SSH pass through it end to end.
++
++## Wiring
++
++| RP2350-Zero (0400Z_K80) | ESP32-C3 (XIAO pin) |
++|---|---|
++| GP28, UART0 TX | GPIO20, RX (D7) |
++| GP29, UART0 RX | GPIO21, TX (D6) |
++| GND | GND |
++| 5 V rail | 5V |
++
++The pins and baud rate can be changed in `menuconfig` ("CUBIX K80 Wi-Fi
++module"); the baud rate must match the RP2350 (C18).
++
++**Grounding (C25):** the module's USB port is a ground connection too.
++Plug it in only for setup, like the RP2350's USB, or into the same Mac.
++
++## Building and flashing
++
++```
++. $IDF_PATH/export.sh            # ESP-IDF v5.4
++cd contrib/cubix/wifi_module
++idf.py build                     # target esp32c3 comes from sdkconfig.defaults
++idf.py -p /dev/ttyACM0 flash monitor
++```
++
++## Console (USB)
++
++| Command | What it does |
++|---|---|
++| `status` | Wi-Fi address, link to the RP2350, packets allowed and dropped on the forwarded ports |
++| `show` | Settings (the Wi-Fi password is never shown) |
++| `wifi <ssid> <password>` | Network to join; used after `save` and `reboot` |
++| `allow <a.b.c.d/n>[,...]` | Who may reach HTTPS and SSH (up to 16). In effect at once |
++| `allow none` | Nobody (the default) |
++| `forward <ext>:<443\|22>[,...]` | Which module ports lead to the RP2350's HTTPS and SSH (default `443:443,22:22`). Nothing else can be forwarded |
++| `save` / `reboot` | Store settings in flash / restart |
++
++**Out of the box the allow-list is empty, so nothing gets in** until you
++set one, for example `allow 192.168.1.0/24` then `save`.
++
++## Tests
++
++- `test/run_core.sh`: the allow-list, forwards, filter rules and console
++  parser (28 checks).
++- `test/nat/run.sh`: esp-lwip (ESP-IDF's own lwIP, built natively) running
++  this firmware's `module_net.c` and `module_core.c`, between the RP2350's
++  real C18 PPP client and a LAN host (25 checks). Needs `PICO_SDK_PATH` and
++  `IDF_PATH`.
++
++Both run from `contrib/cubix/run_tests.sh`.
+diff --git a/contrib/cubix/wifi_module/main/CMakeLists.txt b/contrib/cubix/wifi_module/main/CMakeLists.txt
+new file mode 100644
+index 0000000..32b7453
+--- /dev/null
++++ b/contrib/cubix/wifi_module/main/CMakeLists.txt
+@@ -0,0 +1,4 @@
++idf_component_register(SRCS "main.c" "module_core.c" "module_net.c"
++                       INCLUDE_DIRS "."
++                       PRIV_REQUIRES esp_wifi esp_netif esp_event nvs_flash
++                                     esp_driver_uart esp_driver_usb_serial_jtag lwip)
+diff --git a/contrib/cubix/wifi_module/main/Kconfig.projbuild b/contrib/cubix/wifi_module/main/Kconfig.projbuild
+new file mode 100644
+index 0000000..b6da800
+--- /dev/null
++++ b/contrib/cubix/wifi_module/main/Kconfig.projbuild
+@@ -0,0 +1,19 @@
++menu "CUBIX K80 Wi-Fi module"
++
++    config CUBIX_LINK_TX_GPIO
++        int "UART1 TX to the RP2350's RX (GP29)"
++        default 21
++        help
++            GPIO21 is D6 on a Seeed XIAO ESP32C3.
++
++    config CUBIX_LINK_RX_GPIO
++        int "UART1 RX from the RP2350's TX (GP28)"
++        default 20
++        help
++            GPIO20 is D7 on a Seeed XIAO ESP32C3.
++
++    config CUBIX_LINK_BAUD
++        int "Link baud rate (must match the RP2350, C18)"
++        default 460800
++
++endmenu
+diff --git a/contrib/cubix/wifi_module/main/main.c b/contrib/cubix/wifi_module/main/main.c
+new file mode 100644
+index 0000000..f10d596
+--- /dev/null
++++ b/contrib/cubix/wifi_module/main/main.c
+@@ -0,0 +1,275 @@
++/* main.c - CUBIX K80 Wi-Fi module firmware, ESP32-C3 (C21)
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Joins Wi-Fi as a station and gives the RP2350 controller an IP link over
++   UART1 (PPP, 460800 baud, C18): NAT for the controller's outbound
++   traffic, and TCP forwards for its HTTPS and SSH only, from allow-listed
++   addresses (module_net.c, module_core.c).
++
++   Configuration is over the USB serial console only (the ESP32-C3's
++   built-in USB): the module offers no network service of its own. Type
++   "help". Settings are kept in NVS.
++
++   The module holds the Wi-Fi password, but no TLS or SSH keys: those stay
++   on the RP2350, and HTTPS/SSH are end-to-end through the module.
++*/
++#include <stdio.h>
++#include <string.h>
++
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#include "freertos/timers.h"
++#include "esp_event.h"
++#include "esp_log.h"
++#include "esp_netif.h"
++#include "esp_system.h"
++#include "esp_wifi.h"
++#include "nvs.h"
++#include "nvs_flash.h"
++#include "driver/uart.h"
++#include "driver/usb_serial_jtag.h"
++#include "driver/usb_serial_jtag_vfs.h"
++#include "lwip/tcpip.h"
++#include "netif/ppp/pppos.h"
++
++#include "module_core.h"
++#include "module_net.h"
++
++static const char *TAG = "cubix-wifi";
++
++#define LINK_UART      UART_NUM_1
++#define LINK_RX_BUF    4096
++#define LINK_TX_BUF    4096
++
++static struct core_cfg live;     /* read by the packet filter (tcpip thread) */
++static struct core_cfg edit;     /* changed by the console */
++static esp_netif_t *sta;
++static volatile uint32_t wan_addr, dns_addr;
++static int wifi_retry_s = 1;
++static TimerHandle_t wifi_retry_timer;
++
++/* ---- configuration in NVS ---- */
++
++static void cfg_load(struct core_cfg *c)
++{
++	nvs_handle_t h;
++	size_t len = sizeof(*c);
++
++	core_defaults(c);
++	if (nvs_open("cubix", NVS_READONLY, &h) != ESP_OK)
++		return;
++	if (nvs_get_blob(h, "cfg", c, &len) != ESP_OK || len != sizeof(*c) || core_validate(c)) {
++		ESP_LOGW(TAG, "no valid saved configuration; using defaults (nothing forwarded in)");
++		core_defaults(c);
++	}
++	nvs_close(h);
++}
++
++static esp_err_t cfg_save(const struct core_cfg *c)
++{
++	nvs_handle_t h;
++	esp_err_t e = nvs_open("cubix", NVS_READWRITE, &h);
++
++	if (e != ESP_OK)
++		return e;
++	e = nvs_set_blob(h, "cfg", c, sizeof(*c));
++	if (e == ESP_OK)
++		e = nvs_commit(h);
++	nvs_close(h);
++	return e;
++}
++
++/* ---- lwIP work, always in the tcpip thread ---- */
++
++static void tcpip_start(void *arg);
++
++static void uart_write(const uint8_t *data, size_t len)
++{
++	uart_write_bytes(LINK_UART, data, len);
++}
++
++static void tcpip_apply_cfg(void *arg)
++{
++	(void)arg;
++	live = edit;
++	mnet_apply_forwards();
++}
++
++static void tcpip_wan(void *arg)
++{
++	(void)arg;
++	mnet_wan_changed(wan_addr, dns_addr);
++}
++
++static void tcpip_start(void *arg)
++{
++	(void)arg;
++	if (mnet_start(&live, uart_write))
++		ESP_LOGE(TAG, "PPP server did not start");
++}
++
++/* ---- UART link to the RP2350 ---- */
++
++static void link_rx_task(void *arg)
++{
++	static uint8_t buf[512];
++
++	(void)arg;
++	for (;;) {
++		int n = uart_read_bytes(LINK_UART, buf, sizeof(buf), pdMS_TO_TICKS(20));
++		if (n > 0 && mnet_ppp())
++			pppos_input_tcpip(mnet_ppp(), buf, n);
++	}
++}
++
++static void link_init(void)
++{
++	const uart_config_t uc = {
++		.baud_rate = CONFIG_CUBIX_LINK_BAUD,
++		.data_bits = UART_DATA_8_BITS,
++		.parity = UART_PARITY_DISABLE,
++		.stop_bits = UART_STOP_BITS_1,
++		.flow_ctrl = UART_HW_FLOWCTRL_DISABLE,   /* no RTS/CTS pins (C18) */
++		.source_clk = UART_SCLK_DEFAULT,
++	};
++
++	ESP_ERROR_CHECK(uart_driver_install(LINK_UART, LINK_RX_BUF, LINK_TX_BUF, 0, NULL, 0));
++	ESP_ERROR_CHECK(uart_param_config(LINK_UART, &uc));
++	ESP_ERROR_CHECK(uart_set_pin(LINK_UART, CONFIG_CUBIX_LINK_TX_GPIO, CONFIG_CUBIX_LINK_RX_GPIO,
++				     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
++	tcpip_callback(tcpip_start, NULL);
++	xTaskCreate(link_rx_task, "link_rx", 3072, NULL, 12, NULL);
++}
++
++/* ---- Wi-Fi station ---- */
++
++static void wifi_retry(TimerHandle_t t)
++{
++	(void)t;
++	esp_wifi_connect();
++}
++
++static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
++{
++	(void)arg;
++	if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
++		if (live.ssid[0])
++			esp_wifi_connect();
++		else
++			ESP_LOGW(TAG, "no Wi-Fi network set: use the console (wifi <ssid> <password>)");
++	} else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
++		wan_addr = 0;
++		tcpip_callback(tcpip_wan, NULL);
++		/* retry from a timer, never by blocking the event loop */
++		ESP_LOGW(TAG, "Wi-Fi lost; retry in %d s", wifi_retry_s);
++		xTimerChangePeriod(wifi_retry_timer, pdMS_TO_TICKS(wifi_retry_s * 1000), 0);
++		xTimerStart(wifi_retry_timer, 0);
++		if (wifi_retry_s < 30)
++			wifi_retry_s *= 2;
++	} else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
++		const ip_event_got_ip_t *ev = data;
++		esp_netif_dns_info_t dns;
++
++		wifi_retry_s = 1;
++		wan_addr = ev->ip_info.ip.addr;
++		if (esp_netif_get_dns_info(sta, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK)
++			dns_addr = dns.ip.u_addr.ip4.addr;
++		ESP_LOGI(TAG, "Wi-Fi up: " IPSTR, IP2STR(&ev->ip_info.ip));
++		tcpip_callback(tcpip_wan, NULL);
++	}
++}
++
++static void wifi_init(void)
++{
++	wifi_init_config_t wc = WIFI_INIT_CONFIG_DEFAULT();
++	wifi_config_t sc = { 0 };
++
++	wifi_retry_timer = xTimerCreate("wifi_retry", pdMS_TO_TICKS(1000), pdFALSE, NULL, wifi_retry);
++	ESP_ERROR_CHECK(esp_netif_init());
++	ESP_ERROR_CHECK(esp_event_loop_create_default());
++	sta = esp_netif_create_default_wifi_sta();
++	ESP_ERROR_CHECK(esp_wifi_init(&wc));
++	ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
++	ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
++	strncpy((char *)sc.sta.ssid, live.ssid, sizeof(sc.sta.ssid));
++	strncpy((char *)sc.sta.password, live.pass, sizeof(sc.sta.password));
++	sc.sta.threshold.authmode = live.pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
++	sc.sta.pmf_cfg.capable = true;
++	ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
++	ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));   /* ours is in NVS "cubix" */
++	ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sc));
++	ESP_ERROR_CHECK(esp_wifi_start());
++}
++
++/* ---- USB serial console ---- */
++
++static void print_status(void)
++{
++	struct mnet_stats s;
++	char ip[16];
++	uint32_t a = wan_addr;
++
++	mnet_get_stats(&s);
++	core_format_ip(lwip_ntohl(a), ip, sizeof(ip));
++	printf("wifi: %s\n", a ? ip : "not connected");
++	printf("link to RP2350: %s (up %lu, down %lu)\n", mnet_ppp_up() ? "up" : "down",
++	       (unsigned long)s.ppp_ups, (unsigned long)s.ppp_downs);
++	printf("forwarded-port packets: %lu allowed, %lu dropped; forwards applied %lu times\n",
++	       (unsigned long)s.allowed, (unsigned long)s.dropped, (unsigned long)s.fwd_applied);
++}
++
++static void console_task(void *arg)
++{
++	static char line[CORE_LINE_MAX], out[512];
++	usb_serial_jtag_driver_config_t uc = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
++
++	(void)arg;
++	usb_serial_jtag_driver_install(&uc);
++	usb_serial_jtag_vfs_use_driver();
++	setvbuf(stdin, NULL, _IONBF, 0);
++	printf("\nCUBIX K80 Wi-Fi module. Type help.\n");
++	for (;;) {
++		int rc;
++
++		printf("> ");
++		fflush(stdout);
++		if (!fgets(line, sizeof(line), stdin)) {
++			vTaskDelay(pdMS_TO_TICKS(100));
++			continue;
++		}
++		if (!strncmp(line, "status", 6)) {
++			print_status();
++			continue;
++		}
++		rc = core_console(&edit, line, out, sizeof(out));
++		fputs(out, stdout);
++		if (rc == 1) {
++			tcpip_callback(tcpip_apply_cfg, NULL);
++			if (!strncmp(line, "wifi", 4))
++				printf("the new network is used after save and reboot\n");
++		}
++		else if (rc == 2)
++			printf(cfg_save(&edit) == ESP_OK ? "saved\n" : "error: save failed\n");
++		else if (rc == 3)
++			esp_restart();
++	}
++}
++
++void app_main(void)
++{
++	esp_err_t e = nvs_flash_init();
++
++	if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
++		ESP_ERROR_CHECK(nvs_flash_erase());
++		e = nvs_flash_init();
++	}
++	ESP_ERROR_CHECK(e);
++	cfg_load(&live);
++	edit = live;
++	if (!live.n_allow)
++		ESP_LOGW(TAG, "allow-list empty: HTTPS and SSH are not reachable from Wi-Fi");
++	wifi_init();
++	link_init();
++	xTaskCreate(console_task, "console", 4096, NULL, 5, NULL);
++}
+diff --git a/contrib/cubix/wifi_module/main/module_core.c b/contrib/cubix/wifi_module/main/module_core.c
+new file mode 100644
+index 0000000..c666c1b
+--- /dev/null
++++ b/contrib/cubix/wifi_module/main/module_core.c
+@@ -0,0 +1,271 @@
++/* module_core.c - CUBIX K80 Wi-Fi module: policy and configuration (C21)
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++*/
++#include <ctype.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "module_core.h"
++
++#define IPPROTO_TCP_NUM 6
++
++void core_defaults(struct core_cfg *c)
++{
++	memset(c, 0, sizeof(*c));
++	c->version = CORE_CFG_VERSION;
++	c->n_fwd = 2;
++	c->fwd[0].ext_port = 443;
++	c->fwd[0].int_port = 443;
++	c->fwd[1].ext_port = 22;
++	c->fwd[1].int_port = 22;
++}
++
++void core_format_ip(uint32_t a, char *out, size_t len)
++{
++	snprintf(out, len, "%u.%u.%u.%u", (unsigned)(a >> 24) & 255, (unsigned)(a >> 16) & 255,
++		 (unsigned)(a >> 8) & 255, (unsigned)a & 255);
++}
++
++static uint32_t prefix_mask(uint8_t p)
++{
++	return p == 0 ? 0 : 0xFFFFFFFFu << (32 - p);
++}
++
++/* strict decimal number in [0, max]; advances *s */
++static int parse_num(const char **s, unsigned max, unsigned *out)
++{
++	unsigned v = 0;
++	int n = 0;
++
++	while (isdigit((unsigned char)**s)) {
++		v = v * 10 + (unsigned)(**s - '0');
++		if (v > max || ++n > 5)
++			return -1;
++		(*s)++;
++	}
++	if (!n)
++		return -1;
++	*out = v;
++	return 0;
++}
++
++int core_parse_cidr(const char *s, struct core_cidr *out)
++{
++	unsigned b, prefix = 32;
++	uint32_t a = 0;
++
++	while (*s == ' ')
++		s++;
++	for (int i = 0; i < 4; i++) {
++		if (parse_num(&s, 255, &b))
++			return -1;
++		a = (a << 8) | b;
++		if (i < 3 && *s++ != '.')
++			return -1;
++	}
++	if (*s == '/') {
++		s++;
++		if (parse_num(&s, 32, &prefix))
++			return -1;
++	}
++	while (*s == ' ')
++		s++;
++	if (*s)
++		return -1;
++	if (a & ~prefix_mask((uint8_t)prefix))
++		return -1;   /* host bits set */
++	out->addr = a;
++	out->prefix = (uint8_t)prefix;
++	return 0;
++}
++
++int core_set_allow(struct core_cfg *c, const char *list)
++{
++	struct core_cidr tmp[CORE_ALLOW_MAX];
++	char buf[CORE_LINE_MAX], *tok, *save = NULL;
++	int n = 0;
++
++	if (!strcmp(list, "none")) {
++		c->n_allow = 0;
++		return 0;
++	}
++	if (strlen(list) >= sizeof(buf))
++		return -1;
++	strcpy(buf, list);
++	for (tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
++		if (n == CORE_ALLOW_MAX || core_parse_cidr(tok, &tmp[n]))
++			return -1;
++		n++;
++	}
++	if (!n)
++		return -1;
++	memcpy(c->allow, tmp, sizeof(tmp[0]) * n);
++	c->n_allow = (uint8_t)n;
++	return 0;
++}
++
++int core_set_forwards(struct core_cfg *c, const char *list)
++{
++	struct core_fwd tmp[CORE_FWD_MAX];
++	char buf[CORE_LINE_MAX], *tok, *save = NULL;
++	int n = 0;
++
++	if (strlen(list) >= sizeof(buf))
++		return -1;
++	strcpy(buf, list);
++	for (tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
++		const char *s = tok;
++		unsigned e, i;
++
++		while (*s == ' ')
++			s++;
++		if (n == CORE_FWD_MAX || parse_num(&s, 65535, &e) || *s++ != ':'
++		    || parse_num(&s, 65535, &i) || *s || e == 0)
++			return -1;
++		if (i != 443 && i != 22)
++			return -1;   /* only HTTPS and SSH (C19) */
++		for (int k = 0; k < n; k++)
++			if (tmp[k].ext_port == e)
++				return -1;
++		tmp[n].ext_port = (uint16_t)e;
++		tmp[n].int_port = (uint16_t)i;
++		n++;
++	}
++	if (!n)
++		return -1;
++	memcpy(c->fwd, tmp, sizeof(tmp[0]) * n);
++	c->n_fwd = (uint8_t)n;
++	return 0;
++}
++
++bool core_allowed(const struct core_cfg *c, uint32_t src)
++{
++	for (int i = 0; i < c->n_allow; i++)
++		if ((src & prefix_mask(c->allow[i].prefix)) == c->allow[i].addr)
++			return true;
++	return false;
++}
++
++bool core_in_link_subnet(uint32_t a)
++{
++	return (a & 0xFFFFFF00u) == (CORE_PPP_MODULE_IP & 0xFFFFFF00u);
++}
++
++bool core_drop_inbound(const struct core_cfg *c, uint8_t ip_proto, uint16_t dst_port,
++		       uint32_t src, uint32_t dst)
++{
++	if (core_in_link_subnet(dst))
++		return true;
++	if (ip_proto != IPPROTO_TCP_NUM)
++		return false;
++	for (int i = 0; i < c->n_fwd; i++)
++		if (c->fwd[i].ext_port == dst_port)
++			return !core_allowed(c, src);
++	return false;
++}
++
++int core_validate(const struct core_cfg *c)
++{
++	if (c->version != CORE_CFG_VERSION || c->n_allow > CORE_ALLOW_MAX
++	    || c->n_fwd == 0 || c->n_fwd > CORE_FWD_MAX
++	    || memchr(c->ssid, 0, sizeof(c->ssid)) == NULL
++	    || memchr(c->pass, 0, sizeof(c->pass)) == NULL)
++		return -1;
++	for (int i = 0; i < c->n_allow; i++)
++		if (c->allow[i].prefix > 32 || (c->allow[i].addr & ~prefix_mask(c->allow[i].prefix)))
++			return -1;
++	for (int i = 0; i < c->n_fwd; i++)
++		if (!c->fwd[i].ext_port || (c->fwd[i].int_port != 443 && c->fwd[i].int_port != 22))
++			return -1;
++	return 0;
++}
++
++static void show(const struct core_cfg *c, char *out, size_t len)
++{
++	size_t n = 0;
++	char ip[16];
++
++	n += snprintf(out + n, len - n, "wifi: %s (password %s)\n",
++		      c->ssid[0] ? c->ssid : "(not set)", c->pass[0] ? "set" : "not set");
++	n += snprintf(out + n, len - n, "allow:");
++	if (!c->n_allow)
++		n += snprintf(out + n, len - n, " none (nothing gets in)");
++	for (int i = 0; i < c->n_allow && n < len; i++) {
++		core_format_ip(c->allow[i].addr, ip, sizeof(ip));
++		n += snprintf(out + n, len - n, "%s%s/%u", i ? "," : " ", ip, c->allow[i].prefix);
++	}
++	n += snprintf(out + n, len - n, "\nforward:");
++	for (int i = 0; i < c->n_fwd && n < len; i++)
++		n += snprintf(out + n, len - n, "%s%u:%u", i ? "," : " ", c->fwd[i].ext_port,
++			      c->fwd[i].int_port);
++	if (n < len)
++		snprintf(out + n, len - n, " (TCP, to the RP2350 at 10.42.0.2)\n");
++}
++
++int core_console(struct core_cfg *c, const char *line, char *out, size_t outlen)
++{
++	char buf[CORE_LINE_MAX], *cmd, *arg, *save = NULL;
++
++	out[0] = 0;
++	if (strlen(line) >= sizeof(buf)) {
++		snprintf(out, outlen, "error: line too long\n");
++		return -1;
++	}
++	strcpy(buf, line);
++	buf[strcspn(buf, "\r\n")] = 0;
++	if (!(cmd = strtok_r(buf, " ", &save)))
++		return 0;
++	arg = strtok_r(NULL, "", &save);
++	while (arg && *arg == ' ')
++		arg++;
++
++	if (!strcmp(cmd, "show")) {
++		show(c, out, outlen);
++		return 0;
++	}
++	if (!strcmp(cmd, "wifi")) {
++		char *ssid = arg ? strtok_r(arg, " ", &save) : NULL;
++		char *pass = ssid ? strtok_r(NULL, " ", &save) : NULL;
++		if (!ssid || strlen(ssid) > CORE_SSID_MAX || (pass && strlen(pass) > CORE_PASS_MAX)
++		    || (pass && strlen(pass) < 8) || strtok_r(NULL, " ", &save)) {
++			snprintf(out, outlen, "error: wifi <ssid> [password, 8-%d characters]\n",
++				 CORE_PASS_MAX);
++			return -1;
++		}
++		strcpy(c->ssid, ssid);
++		strcpy(c->pass, pass ? pass : "");
++		snprintf(out, outlen, "ok (not saved: use save)\n");
++		return 1;
++	}
++	if (!strcmp(cmd, "allow")) {
++		if (!arg || core_set_allow(c, arg)) {
++			snprintf(out, outlen, "error: allow <a.b.c.d/n>[,...] (max %d), or allow none\n",
++				 CORE_ALLOW_MAX);
++			return -1;
++		}
++		snprintf(out, outlen, "ok, in effect now (not saved: use save)\n");
++		return 1;
++	}
++	if (!strcmp(cmd, "forward")) {
++		if (!arg || core_set_forwards(c, arg)) {
++			snprintf(out, outlen, "error: forward <ext>:<443|22>[,...] (max %d)\n",
++				 CORE_FWD_MAX);
++			return -1;
++		}
++		snprintf(out, outlen, "ok, in effect now (not saved: use save)\n");
++		return 1;
++	}
++	if (!strcmp(cmd, "save"))
++		return 2;
++	if (!strcmp(cmd, "reboot"))
++		return 3;
++	if (!strcmp(cmd, "help")) {
++		snprintf(out, outlen, "show | wifi <ssid> [password] | allow <cidr,...>|none | "
++			 "forward <ext>:<443|22>,... | save | reboot\n");
++		return 0;
++	}
++	snprintf(out, outlen, "error: unknown command (try help)\n");
++	return -1;
++}
+diff --git a/contrib/cubix/wifi_module/main/module_core.h b/contrib/cubix/wifi_module/main/module_core.h
+new file mode 100644
+index 0000000..9f3eab8
+--- /dev/null
++++ b/contrib/cubix/wifi_module/main/module_core.h
+@@ -0,0 +1,103 @@
++/* module_core.h - CUBIX K80 Wi-Fi module: policy and configuration (C21)
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Portable C, no ESP-IDF or lwIP: the allow-list, the port forwards, the
++   saved configuration and the console commands. Tested on the host.
++   Addresses are IPv4 in host byte order.
++*/
++#ifndef MODULE_CORE_H
++#define MODULE_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define CORE_SSID_MAX      32
++#define CORE_PASS_MAX      64
++#define CORE_ALLOW_MAX     16
++#define CORE_FWD_MAX       4
++#define CORE_LINE_MAX      256
++
++/* The link to the RP2350 (C18): fixed addresses, assigned by the module */
++#define CORE_PPP_MODULE_IP  0x0A2A0001u   /* 10.42.0.1 */
++#define CORE_PPP_RP2350_IP  0x0A2A0002u   /* 10.42.0.2 */
++
++struct core_cidr {
++	uint32_t addr;     /* network address */
++	uint8_t  prefix;   /* 0..32 */
++};
++
++struct core_fwd {
++	uint16_t ext_port; /* port on the module's Wi-Fi address */
++	uint16_t int_port; /* port on the RP2350 */
++};
++
++struct core_cfg {
++	uint32_t version;
++	char ssid[CORE_SSID_MAX + 1];
++	char pass[CORE_PASS_MAX + 1];
++	uint8_t n_allow;
++	struct core_cidr allow[CORE_ALLOW_MAX];
++	uint8_t n_fwd;
++	struct core_fwd fwd[CORE_FWD_MAX];
++};
++
++#define CORE_CFG_VERSION 1
++
++/* Defaults: no Wi-Fi credentials, an EMPTY allow-list (nothing gets in),
++ * forwards for HTTPS (443) and SSH (22) only. */
++void core_defaults(struct core_cfg *c);
++
++/* Parse "a.b.c.d" or "a.b.c.d/n". Returns 0 on success. Host bits in the
++ * address are rejected ("10.0.0.5/24" is a mistake, not a network). */
++int core_parse_cidr(const char *s, struct core_cidr *out);
++
++/* Parse a comma-separated allow-list; replaces c->allow on success only. */
++int core_set_allow(struct core_cfg *c, const char *list);
++
++/* Parse "ext:int,ext:int" (TCP). Only the RP2350's HTTPS and SSH services
++ * may be forwarded: int must be 443 or 22 (C19 policy). Replaces c->fwd on
++ * success only. */
++int core_set_forwards(struct core_cfg *c, const char *list);
++
++/* Is this source address on the allow-list? */
++bool core_allowed(const struct core_cfg *c, uint32_t src);
++
++/* The packet-filter decision for a packet arriving on Wi-Fi: returns true
++ * to drop it.
++ * - Anything addressed into the link's subnet (10.42.0.0/24) is dropped:
++ *   with IP forwarding on (NAT needs it), a LAN host could otherwise route
++ *   straight to the RP2350 on any port, around the forwards and the
++ *   allow-list. Legitimate replies arrive for the module's Wi-Fi address.
++ * - TCP to a forwarded port is dropped unless the source is allow-listed.
++ * - Anything else (replies to the RP2350's outbound NAT flows) is left to
++ *   the NAT. */
++bool core_drop_inbound(const struct core_cfg *c, uint8_t ip_proto, uint16_t dst_port,
++		       uint32_t src, uint32_t dst);
++
++/* is this address inside the module <-> RP2350 link subnet? */
++bool core_in_link_subnet(uint32_t a);
++
++/* Check a loaded configuration (from flash); 0 if usable. */
++int core_validate(const struct core_cfg *c);
++
++/* Console. Executes one line; writes the reply into out. Returns:
++ *   0  done, nothing else to do
++ *   1  configuration changed in RAM (not saved yet)
++ *   2  "save": the caller writes the configuration to flash
++ *   3  "reboot": the caller restarts
++ *  -1  error (the reply says why)
++ * Commands:
++ *   show                      configuration (the Wi-Fi password is hidden)
++ *   wifi <ssid> [password]    station credentials (no spaces in either)
++ *   allow <cidr>[,<cidr>...]  allow-list for the forwarded ports
++ *   allow none                empty allow-list (nothing gets in)
++ *   forward <ext>:<int>[,...] TCP forwards to the RP2350 (int 443 or 22)
++ *   save / reboot / help
++ */
++int core_console(struct core_cfg *c, const char *line, char *out, size_t outlen);
++
++void core_format_ip(uint32_t a, char *out, size_t len);
++
++#endif
+diff --git a/contrib/cubix/wifi_module/main/module_hooks.h b/contrib/cubix/wifi_module/main/module_hooks.h
+new file mode 100644
+index 0000000..c4b2210
+--- /dev/null
++++ b/contrib/cubix/wifi_module/main/module_hooks.h
+@@ -0,0 +1,17 @@
++/* module_hooks.h - lwIP hook for the CUBIX K80 Wi-Fi module (C21)
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Injected into ESP-IDF's lwIP build (see the project CMakeLists.txt) as
++   ESP_IDF_LWIP_HOOK_FILENAME. LWIP_HOOK_IP4_INPUT runs at the start of
++   ip4_input(), before esp-lwip's NAPT rewrites anything, so the filter
++   sees the real destination address and the forwarded (external) port. */
++#ifndef MODULE_HOOKS_H
++#define MODULE_HOOKS_H
++
++struct pbuf;
++struct netif;
++int mnet_ip4_input_hook(struct pbuf *p, struct netif *inp);
++
++#define LWIP_HOOK_IP4_INPUT(p, inp) mnet_ip4_input_hook((p), (inp))
++
++#endif
+diff --git a/contrib/cubix/wifi_module/main/module_net.c b/contrib/cubix/wifi_module/main/module_net.c
+new file mode 100644
+index 0000000..055030f
+--- /dev/null
++++ b/contrib/cubix/wifi_module/main/module_net.c
+@@ -0,0 +1,204 @@
++/* module_net.c - CUBIX K80 Wi-Fi module: PPP server, NAT, forwards (C21)
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Traffic rules (C18, C19):
++   - The RP2350 is 10.42.0.2 on a PPP link; the module is 10.42.0.1. No PPP
++     authentication: the UART wires are the trust boundary.
++   - Outbound from the RP2350 (DNS, SNTP, MQTT, step-ca) is NAT'd to the
++     module's Wi-Fi address (esp-lwip NAPT enabled on the PPP interface).
++   - Inbound: only the configured TCP forwards (HTTPS 443 and SSH 22 by
++     default), only from allow-listed sources. Forwarding rewrites only the
++     destination, so the RP2350 sees the client's real address and can
++     apply its own SSH allow-list.
++   - The module holds no TLS or SSH keys and terminates no connections
++     for the RP2350; it only routes.
++*/
++#include <string.h>
++
++#include "lwip/opt.h"
++#include "lwip/ip4.h"
++#include "lwip/prot/ip.h"
++#include "lwip/prot/ip4.h"
++#include "lwip/prot/tcp.h"
++#include "lwip/lwip_napt.h"
++#include "netif/ppp/pppos.h"
++
++#include "module_net.h"
++
++static struct {
++	const struct core_cfg *cfg;
++	mnet_uart_write_fn uart_write;
++	ppp_pcb *ppp;
++	struct netif ppp_netif;
++	int up;
++	uint32_t wan_addr;          /* network byte order, 0 = none */
++	uint32_t dns_addr;
++	uint16_t mapped[CORE_FWD_MAX];
++	int n_mapped;
++	struct mnet_stats st;
++} M;
++
++static u32_t ppp_out(ppp_pcb *pcb, const void *data, u32_t len, void *ctx)
++{
++	(void)pcb;
++	(void)ctx;
++	M.uart_write(data, len);
++	return len;
++}
++
++static void remove_forwards(void)
++{
++	for (int i = 0; i < M.n_mapped; i++) {
++		/* esp-lwip's ip_portmap_add can leave duplicates: remove them all */
++		while (ip_portmap_remove(IP_PROTO_TCP, M.mapped[i]))
++			;
++	}
++	M.n_mapped = 0;
++}
++
++void mnet_apply_forwards(void)
++{
++	ip4_addr_t rp;
++
++	remove_forwards();
++	if (!M.up || !M.wan_addr)
++		return;   /* reapplied when both the link and the Wi-Fi address exist */
++	IP4_ADDR(&rp, (CORE_PPP_RP2350_IP >> 24) & 255, (CORE_PPP_RP2350_IP >> 16) & 255,
++		 (CORE_PPP_RP2350_IP >> 8) & 255, CORE_PPP_RP2350_IP & 255);
++	for (int i = 0; i < M.cfg->n_fwd; i++) {
++		while (ip_portmap_remove(IP_PROTO_TCP, M.cfg->fwd[i].ext_port))
++			;
++		if (ip_portmap_add(IP_PROTO_TCP, M.wan_addr, M.cfg->fwd[i].ext_port,
++				   rp.addr, M.cfg->fwd[i].int_port))
++			M.mapped[M.n_mapped++] = M.cfg->fwd[i].ext_port;
++	}
++	M.st.fwd_applied++;
++}
++
++static void set_dns(void)
++{
++	ip4_addr_t dns;
++
++	if (!M.dns_addr)
++		return;
++	dns.addr = M.dns_addr;
++	ppp_set_ipcp_dnsaddr(M.ppp, 0, &dns);
++}
++
++static void ppp_status(ppp_pcb *pcb, int err, void *ctx)
++{
++	(void)ctx;
++	if (err == PPPERR_NONE) {
++		M.up = 1;
++		M.st.ppp_ups++;
++		/* NAT for everything the RP2350 sends out; this also sets up the
++		 * port-map table, so forwards are added after it */
++		ip_napt_enable_netif(&M.ppp_netif, 1);
++		mnet_apply_forwards();
++		return;
++	}
++	if (M.up)
++		M.st.ppp_downs++;
++	M.up = 0;
++	remove_forwards();
++	if (err != PPPERR_USER) {
++		/* the RP2350 went away: wait for it to dial again */
++		set_dns();
++		ppp_listen(pcb);
++	}
++}
++
++int mnet_start(const struct core_cfg *cfg, mnet_uart_write_fn uart_write)
++{
++	ip4_addr_t ours, his;
++
++	memset(&M, 0, sizeof(M));
++	M.cfg = cfg;
++	M.uart_write = uart_write;
++	M.ppp = pppos_create(&M.ppp_netif, ppp_out, ppp_status, NULL);
++	if (!M.ppp)
++		return -1;
++	IP4_ADDR(&ours, 10, 42, 0, 1);
++	IP4_ADDR(&his, 10, 42, 0, 2);
++	ppp_set_ipcp_ouraddr(M.ppp, &ours);
++	ppp_set_ipcp_hisaddr(M.ppp, &his);
++	/* not the default route: that stays on Wi-Fi */
++	return ppp_listen(M.ppp) == ERR_OK ? 0 : -1;
++}
++
++void mnet_uart_input(const uint8_t *data, size_t len)
++{
++	if (M.ppp)
++		pppos_input(M.ppp, (u8_t *)data, (int)len);
++}
++
++void mnet_wan_changed(uint32_t wan_addr, uint32_t dns_addr)
++{
++	M.wan_addr = wan_addr;
++	if (dns_addr)
++		M.dns_addr = dns_addr;
++	if (M.ppp && !M.up)
++		set_dns();
++	mnet_apply_forwards();
++}
++
++int mnet_ip4_input_hook(struct pbuf *p, struct netif *inp)
++{
++	const struct ip_hdr *iph;
++	const struct tcp_hdr *tcph;
++	u16_t hlen, off;
++
++	if (!M.cfg || inp == &M.ppp_netif || p->len < IP_HLEN)
++		return 0;
++	iph = (const struct ip_hdr *)p->payload;
++	if (IPH_V(iph) != 4)
++		return 0;
++	/* nothing from Wi-Fi may be addressed into the link subnet: with IP
++	 * forwarding on, that would reach the RP2350 around the forwards */
++	if (core_in_link_subnet(lwip_ntohl(iph->dest.addr))) {
++		pbuf_free(p);
++		M.st.dropped++;
++		return 1;
++	}
++	if (IPH_PROTO(iph) != IP_PROTO_TCP)
++		return 0;
++	hlen = IPH_HL_BYTES(iph);
++	off = lwip_ntohs(IPH_OFFSET(iph));
++	if (hlen < IP_HLEN || (off & IP_OFFMASK))
++		return 0;   /* malformed or a later fragment: no TCP header here */
++	if (p->len < hlen + 4) {
++		/* a first fragment too short to hold the ports: never forwarded */
++		pbuf_free(p);
++		M.st.dropped++;
++		return 1;
++	}
++	tcph = (const struct tcp_hdr *)((const u8_t *)p->payload + hlen);
++	if (core_drop_inbound(M.cfg, IP_PROTO_TCP, lwip_ntohs(tcph->dest),
++			      lwip_ntohl(iph->src.addr), lwip_ntohl(iph->dest.addr))) {
++		pbuf_free(p);
++		M.st.dropped++;
++		return 1;
++	}
++	for (int i = 0; i < M.cfg->n_fwd; i++)
++		if (M.cfg->fwd[i].ext_port == lwip_ntohs(tcph->dest)) {
++			M.st.allowed++;
++			break;
++		}
++	return 0;
++}
++
++ppp_pcb *mnet_ppp(void)
++{
++	return M.ppp;
++}
++
++int mnet_ppp_up(void)
++{
++	return M.up;
++}
++
++void mnet_get_stats(struct mnet_stats *s)
++{
++	*s = M.st;
++}
+diff --git a/contrib/cubix/wifi_module/main/module_net.h b/contrib/cubix/wifi_module/main/module_net.h
+new file mode 100644
+index 0000000..bd7dd64
+--- /dev/null
++++ b/contrib/cubix/wifi_module/main/module_net.h
+@@ -0,0 +1,53 @@
++/* module_net.h - CUBIX K80 Wi-Fi module: PPP server, NAT, forwards (C21)
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Uses only lwIP's raw API plus esp-lwip's NAPT, so the same file runs in
++   the ESP-IDF firmware and in the host test. All functions except the
++   input hook must be called with the lwIP core locked (in the tcpip
++   thread on ESP-IDF).
++*/
++#ifndef MODULE_NET_H
++#define MODULE_NET_H
++
++#include <stdint.h>
++#include "lwip/netif.h"
++#include "lwip/pbuf.h"
++#include "netif/ppp/ppp.h"
++#include "module_core.h"
++
++/* writes PPP bytes to the UART towards the RP2350 */
++typedef void (*mnet_uart_write_fn)(const uint8_t *data, size_t len);
++
++struct mnet_stats {
++	uint32_t ppp_ups, ppp_downs;
++	uint32_t allowed, dropped;   /* SYN-or-any TCP to forwarded ports */
++	uint32_t fwd_applied;        /* times the port forwards were (re)applied */
++};
++
++/* Start the PPP server towards the RP2350 (10.42.0.1 <-> 10.42.0.2). cfg
++ * stays owned by the caller and is read live by the input hook, so an
++ * allow-list change takes effect at once. */
++int mnet_start(const struct core_cfg *cfg, mnet_uart_write_fn uart_write);
++
++/* Bytes from the UART (call with the core locked, or use pppos_input_tcpip
++ * on mnet_ppp() from another thread). */
++void mnet_uart_input(const uint8_t *data, size_t len);
++
++/* The Wi-Fi side got (or lost: 0) its address; dns is passed to the RP2350
++ * at the next PPP negotiation. Addresses in network byte order, as in
++ * ip4_addr_t.addr. */
++void mnet_wan_changed(uint32_t wan_addr, uint32_t dns_addr);
++
++/* Re-apply the forwards (after a configuration change). */
++void mnet_apply_forwards(void);
++
++/* The LWIP_HOOK_IP4_INPUT hook: drops TCP to a forwarded port from a
++ * source not on the allow-list. Returns 1 if it ate (freed) the packet. */
++int mnet_ip4_input_hook(struct pbuf *p, struct netif *inp);
++
++ppp_pcb *mnet_ppp(void);
++int mnet_ppp_up(void);
++void mnet_get_stats(struct mnet_stats *s);
++
++#endif
+diff --git a/contrib/cubix/wifi_module/sdkconfig.defaults b/contrib/cubix/wifi_module/sdkconfig.defaults
+new file mode 100644
+index 0000000..9290e60
+--- /dev/null
++++ b/contrib/cubix/wifi_module/sdkconfig.defaults
+@@ -0,0 +1,16 @@
++# CUBIX K80 Wi-Fi module (C21)
++CONFIG_IDF_TARGET="esp32c3"
++# console on the ESP32-C3's built-in USB; UART1 carries the PPP link
++CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
++# PPP server towards the RP2350
++CONFIG_LWIP_PPP_SUPPORT=y
++CONFIG_LWIP_PPP_SERVER_SUPPORT=y
++CONFIG_LWIP_PPP_ENABLE_IPV6=n
++# NAT for the RP2350's outbound traffic, and port forwards in
++CONFIG_LWIP_IP_FORWARD=y
++CONFIG_LWIP_IPV4_NAPT=y
++CONFIG_LWIP_IPV4_NAPT_PORTMAP=y
++# notice when the RP2350 goes away (powered off), then listen for it again
++CONFIG_LWIP_ENABLE_LCP_ECHO=y
++CONFIG_LWIP_LCP_ECHOINTERVAL=5
++CONFIG_LWIP_LCP_MAXECHOFAILS=3
+diff --git a/contrib/cubix/wifi_module/test/core_test.c b/contrib/cubix/wifi_module/test/core_test.c
+new file mode 100644
+index 0000000..5afb92a
+--- /dev/null
++++ b/contrib/cubix/wifi_module/test/core_test.c
+@@ -0,0 +1,91 @@
++/* core_test.c - host unit test of module_core.c (CUBIX K80, C21)
++   SPDX-License-Identifier: GPL-3.0-or-later */
++#include <stdio.h>
++#include <string.h>
++#include "module_core.h"
++
++static int failures;
++static void check(const char *what, int ok)
++{
++	printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
++	if (!ok) failures++;
++}
++
++#define IP(a, b, c, d) (((uint32_t)(a) << 24) | ((b) << 16) | ((c) << 8) | (d))
++#define WAN IP(192, 168, 1, 50)   /* the module's Wi-Fi address */
++
++int main(void)
++{
++	struct core_cfg c;
++	struct core_cidr r;
++	char out[512];
++
++	core_defaults(&c);
++	check("defaults: empty allow-list, so nothing gets in",
++	      c.n_allow == 0 && core_drop_inbound(&c, 6, 443, IP(192, 168, 1, 10), WAN)
++	      && core_drop_inbound(&c, 6, 22, IP(192, 168, 1, 10), WAN));
++	check("defaults: forwards are HTTPS 443 and SSH 22 only",
++	      c.n_fwd == 2 && c.fwd[0].ext_port == 443 && c.fwd[1].ext_port == 22);
++	check("defaults validate", core_validate(&c) == 0);
++
++	check("parse a.b.c.d/n", !core_parse_cidr("192.168.1.0/24", &r) && r.addr == IP(192, 168, 1, 0) && r.prefix == 24);
++	check("parse a single address as /32", !core_parse_cidr("10.0.0.7", &r) && r.prefix == 32);
++	check("reject host bits (10.0.0.5/24)", core_parse_cidr("10.0.0.5/24", &r) != 0);
++	check("reject bad octet, prefix, garbage",
++	      core_parse_cidr("256.1.1.1", &r) && core_parse_cidr("1.2.3.4/33", &r)
++	      && core_parse_cidr("1.2.3", &r) && core_parse_cidr("1.2.3.4x", &r)
++	      && core_parse_cidr("", &r) && core_parse_cidr("1..2.3", &r));
++
++	check("allow-list set", !core_set_allow(&c, "192.168.1.0/24,10.9.8.7"));
++	check("allowed: inside the /24 and the single address",
++	      core_allowed(&c, IP(192, 168, 1, 77)) && core_allowed(&c, IP(10, 9, 8, 7)));
++	check("not allowed: neighbouring networks and addresses",
++	      !core_allowed(&c, IP(192, 168, 2, 1)) && !core_allowed(&c, IP(10, 9, 8, 6)));
++	check("bad allow-list rejected and the old one kept",
++	      core_set_allow(&c, "192.168.1.0/24,nonsense") != 0 && c.n_allow == 2);
++	check("filter: forwarded port from an allowed client passes",
++	      !core_drop_inbound(&c, 6, 443, IP(192, 168, 1, 77), WAN));
++	check("filter: forwarded port from anyone else is dropped",
++	      core_drop_inbound(&c, 6, 443, IP(192, 168, 9, 9), WAN) && core_drop_inbound(&c, 6, 22, IP(8, 8, 8, 8), WAN));
++	check("filter: other ports and UDP are left to the NAT (replies to outbound flows)",
++	      !core_drop_inbound(&c, 6, 51000, IP(8, 8, 8, 8), WAN) && !core_drop_inbound(&c, 17, 443, IP(8, 8, 8, 8), WAN));
++
++	check("filter: anything from Wi-Fi addressed into 10.42.0.0/24 is dropped, even from an allowed client",
++	      core_drop_inbound(&c, 6, 443, IP(192, 168, 1, 77), IP(10, 42, 0, 2))
++	      && core_drop_inbound(&c, 6, 80, IP(192, 168, 1, 77), IP(10, 42, 0, 2))
++	      && core_drop_inbound(&c, 17, 53, IP(192, 168, 1, 77), IP(10, 42, 0, 1))
++	      && core_drop_inbound(&c, 1, 0, IP(192, 168, 1, 77), IP(10, 42, 0, 9)));
++	check("forwards: 8443:443,2222:22 accepted", !core_set_forwards(&c, "8443:443,2222:22")
++	      && c.n_fwd == 2 && c.fwd[0].ext_port == 8443 && c.fwd[1].int_port == 22);
++	check("forwards: anything but HTTPS/SSH on the RP2350 refused (C19)",
++	      core_set_forwards(&c, "80:80") && core_set_forwards(&c, "1883:1883") && c.n_fwd == 2);
++	check("forwards: duplicates, port 0, too many refused",
++	      core_set_forwards(&c, "443:443,443:22") && core_set_forwards(&c, "0:443")
++	      && core_set_forwards(&c, "1:443,2:443,3:443,4:443,5:443"));
++	check("filter follows the new forwards", core_drop_inbound(&c, 6, 8443, IP(1, 1, 1, 1), WAN)
++	      && !core_drop_inbound(&c, 6, 443, IP(1, 1, 1, 1), WAN));
++
++	check("console: wifi sets credentials", core_console(&c, "wifi Lab-Net correct-horse\n", out, sizeof(out)) == 1
++	      && !strcmp(c.ssid, "Lab-Net") && !strcmp(c.pass, "correct-horse"));
++	check("console: short password refused", core_console(&c, "wifi Lab-Net short", out, sizeof(out)) == -1
++	      && !strcmp(c.pass, "correct-horse"));
++	core_console(&c, "show", out, sizeof(out));
++	check("console: show hides the password", !strstr(out, "correct-horse") && strstr(out, "Lab-Net")
++	      && strstr(out, "192.168.1.0/24"));
++	check("console: allow none empties the list", core_console(&c, "allow none", out, sizeof(out)) == 1 && c.n_allow == 0);
++	check("console: save and reboot reported to the caller",
++	      core_console(&c, "save", out, sizeof(out)) == 2 && core_console(&c, "reboot", out, sizeof(out)) == 3);
++	check("console: unknown command is an error", core_console(&c, "telnet on", out, sizeof(out)) == -1);
++
++	struct core_cfg bad = c;
++	bad.fwd[0].int_port = 80;
++	check("validate rejects a corrupted forward", core_validate(&bad) != 0);
++	bad = c; bad.version = 99;
++	check("validate rejects another version", core_validate(&bad) != 0);
++	bad = c; memset(bad.ssid, 'x', sizeof(bad.ssid));
++	check("validate rejects an unterminated SSID", core_validate(&bad) != 0);
++
++	printf("%s (%d failure%s)\n", failures ? "FAILED" : "module core: all passed", failures,
++	       failures == 1 ? "" : "s");
++	return failures ? 1 : 0;
++}
+diff --git a/contrib/cubix/wifi_module/test/nat/driver.c b/contrib/cubix/wifi_module/test/nat/driver.c
+new file mode 100644
+index 0000000..8ae6ba8
+--- /dev/null
++++ b/contrib/cubix/wifi_module/test/nat/driver.c
+@@ -0,0 +1,219 @@
++/* driver.c - runs the C21 NAT test: RP2350 <-PPP-> module <-Wi-Fi-> LAN
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Starts rp_sim, module_sim and lan_sim on socketpairs (the UART is a
++   stream, the "Wi-Fi" link carries one IP packet per message), then drives
++   them over control channels and checks the results.
++   Usage: driver <dir with the three programs> */
++#define _GNU_SOURCE
++#include <signal.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++static const char *dir;
++static int failures;
++static int uart[2], wifi[2];
++static struct sim { const char *name; pid_t pid; int ctl; } rp = { "rp", 0, -1 }, mod = { "module", 0, -1 }, lan = { "lan", 0, -1 };
++
++static void check(const char *what, int ok)
++{
++	printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
++	fflush(stdout);
++	if (!ok) failures++;
++}
++
++static void start(struct sim *s, const char *prog, int a, int b)
++{
++	int cv[2];
++	char p[512], fa[16], fb[16], fc[16];
++
++	socketpair(AF_UNIX, SOCK_STREAM, 0, cv);
++	s->pid = fork();
++	if (s->pid == 0) {
++		close(cv[0]);
++		snprintf(p, sizeof(p), "%s/%s", dir, prog);
++		snprintf(fa, sizeof(fa), "%d", a);
++		snprintf(fb, sizeof(fb), "%d", b);
++		snprintf(fc, sizeof(fc), "%d", cv[1]);
++		if (b >= 0) execl(p, prog, fa, fb, fc, (char *)NULL);
++		else execl(p, prog, fa, fc, (char *)NULL);
++		_exit(127);
++	}
++	close(cv[1]);
++	s->ctl = cv[0];
++}
++
++static void stop(struct sim *s)
++{
++	if (s->pid > 0) { kill(s->pid, SIGTERM); waitpid(s->pid, NULL, 0); s->pid = 0; }
++	if (s->ctl >= 0) { close(s->ctl); s->ctl = -1; }
++}
++
++/* one command, one reply line */
++static void ask(struct sim *s, char *out, size_t len, const char *fmt, ...)
++{
++	char cmd[300];
++	size_t n = 0;
++	va_list ap;
++
++	va_start(ap, fmt); vsnprintf(cmd, sizeof(cmd) - 2, fmt, ap); va_end(ap);
++	strcat(cmd, "\n");
++	if (write(s->ctl, cmd, strlen(cmd)) < 0) { snprintf(out, len, "dead"); return; }
++	while (n + 1 < len) {
++		ssize_t r = read(s->ctl, out + n, 1);
++		if (r <= 0) break;
++		if (out[n] == '\n') break;
++		n++;
++	}
++	out[n] = 0;
++	cmd[strcspn(cmd, "\n")] = 0;
++	printf("    %s: %s -> %s\n", s->name, cmd, out);
++}
++
++static int wait_up(int seconds)
++{
++	char r[100];
++	for (int i = 0; i < seconds * 4; i++) {
++		ask(&rp, r, sizeof(r), "up");
++		if (!strncmp(r, "up 10.42.0.2", 12)) return 1;
++		usleep(250000);
++	}
++	return 0;
++}
++
++static unsigned accepts(int port, char *peer)
++{
++	char r[100];
++	unsigned n = 0;
++	ask(&rp, r, sizeof(r), "peer %d", port);
++	sscanf(r, "%u %63s", &n, peer);
++	return n;
++}
++
++static unsigned dropped(void)
++{
++	char r[200];
++	unsigned d = 0;
++	ask(&mod, r, sizeof(r), "stats");
++	char *p = strstr(r, "dropped=");
++	if (p) sscanf(p, "dropped=%u", &d);
++	return d;
++}
++
++int main(int argc, char **argv)
++{
++	char r[200], peer[64], peer2[64];
++	unsigned a0, a1, d0;
++
++	if (argc < 2) return 2;
++	dir = argv[1];
++	setvbuf(stdout, NULL, _IONBF, 0);
++	signal(SIGPIPE, SIG_IGN);
++	socketpair(AF_UNIX, SOCK_STREAM, 0, uart);
++	socketpair(AF_UNIX, SOCK_SEQPACKET, 0, wifi);
++
++	start(&mod, "module_sim", uart[1], wifi[0]);
++	start(&lan, "lan_sim", wifi[1], -1);
++	start(&rp, "rp_sim", uart[0], -1);
++
++	/* 1. the link */
++	check("PPP link up; the RP2350 is given 10.42.0.2", wait_up(30));
++	ask(&rp, r, sizeof(r), "dns");
++	check("the module passes its Wi-Fi DNS server to the RP2350", !strcmp(r, "192.168.50.53"));
++
++	/* 2. forwards from an allowed client (192.168.50.10, in 192.168.50.0/28) */
++	ask(&lan, r, sizeof(r), "tcp 192.168.50.1 443");
++	a0 = accepts(443, peer);
++	check("HTTPS (443) from an allow-listed client reaches the RP2350", !strcmp(r, "tcp ok") && a0 == 1);
++	check("  ...and the RP2350 sees the client's real address (no source NAT)", !strcmp(peer, "192.168.50.10"));
++	ask(&lan, r, sizeof(r), "tcp 192.168.50.1 22");
++	a1 = accepts(22, peer);
++	check("SSH (22) from an allow-listed client reaches the RP2350, real address kept",
++	      !strcmp(r, "tcp ok") && a1 == 1 && !strcmp(peer, "192.168.50.10"));
++
++	/* 3. a client not on the allow-list */
++	ask(&lan, r, sizeof(r), "setip 192.168.50.99");
++	d0 = dropped();
++	ask(&lan, r, sizeof(r), "tcp 192.168.50.1 443");
++	check("HTTPS from a client not on the allow-list gets no answer", strcmp(r, "tcp ok") != 0);
++	ask(&lan, r, sizeof(r), "tcp 192.168.50.1 22");
++	check("SSH from a client not on the allow-list gets no answer", strcmp(r, "tcp ok") != 0);
++	check("  ...the RP2350 never saw either connection", accepts(443, peer) == 1 && accepts(22, peer2) == 1);
++	check("  ...the module's filter dropped the packets", dropped() > d0);
++
++	/* 4. ports that are not forwarded */
++	ask(&lan, r, sizeof(r), "setip 192.168.50.10");
++	ask(&lan, r, sizeof(r), "tcp 192.168.50.1 80");
++	check("port 80 (not forwarded) is refused, even for an allowed client", strcmp(r, "tcp ok") != 0);
++	check("  ...the RP2350's port-80 listener was never reached", accepts(80, peer) == 0);
++
++	/* 5. routing straight to the RP2350 around the forwards */
++	ask(&lan, r, sizeof(r), "tcp 10.42.0.2 80");
++	check("a LAN host routing directly to 10.42.0.2:80 is blocked", strcmp(r, "tcp ok") != 0 && accepts(80, peer) == 0);
++	ask(&lan, r, sizeof(r), "setip 192.168.50.99");
++	ask(&lan, r, sizeof(r), "tcp 10.42.0.2 443");
++	check("a refused client routing directly to 10.42.0.2:443 is blocked", strcmp(r, "tcp ok") != 0 && accepts(443, peer) == 1);
++	ask(&lan, r, sizeof(r), "setip 192.168.50.10");
++	ask(&lan, r, sizeof(r), "udp 10.42.0.2 7");
++	ask(&rp, peer, sizeof(peer), "peer udp");
++	check("UDP sent straight to 10.42.0.2 never reaches the RP2350", strcmp(r, "udp ok") != 0 && !strcmp(peer, "0.0.0.0"));
++
++	/* 6. the RP2350's own outbound traffic is NAT'd */
++	ask(&rp, r, sizeof(r), "tcp 192.168.50.10 7");
++	ask(&lan, peer, sizeof(peer), "peer tcp");
++	check("outbound TCP from the RP2350 works (MQTT, step-ca)", !strcmp(r, "tcp ok"));
++	check("  ...and is NAT'd: the LAN sees the module's address", !strcmp(peer, "1 192.168.50.1"));
++	ask(&rp, r, sizeof(r), "udp 192.168.50.10 7");
++	ask(&lan, peer, sizeof(peer), "peer udp");
++	check("outbound UDP from the RP2350 works (DNS, SNTP) and is NAT'd", !strcmp(r, "udp ok") && !strcmp(peer, "192.168.50.1"));
++
++	/* 7. allow-list changes take effect at once */
++	ask(&mod, r, sizeof(r), "console allow 192.168.50.99/32");
++	ask(&lan, r, sizeof(r), "tcp 192.168.50.1 443");
++	check("after 'allow 192.168.50.99/32', the old client is refused at once", strcmp(r, "tcp ok") != 0);
++	ask(&lan, r, sizeof(r), "setip 192.168.50.99");
++	ask(&lan, r, sizeof(r), "tcp 192.168.50.1 443");
++	a0 = accepts(443, peer);
++	check("  ...and the newly allowed client gets through", !strcmp(r, "tcp ok") && !strcmp(peer, "192.168.50.99"));
++	ask(&mod, r, sizeof(r), "console forward 80:80");
++	check("the console refuses to forward anything but HTTPS/SSH", !strncmp(r, "-1 ", 3));
++
++	/* 8. the RP2350 reboots (a new PPP client on the same wire) */
++	stop(&rp);
++	start(&rp, "rp_sim", uart[0], -1);
++	check("after the RP2350 restarts, the link comes back", wait_up(40));
++	ask(&lan, r, sizeof(r), "tcp 192.168.50.1 443");
++	a1 = accepts(443, peer);
++	check("  ...and the forward works again (fresh RP2350, count 1)", !strcmp(r, "tcp ok") && a1 == 1 && !strcmp(peer, "192.168.50.99"));
++	ask(&mod, r, sizeof(r), "stats");
++	ask(&mod, r, sizeof(r), "portmaps");
++
++	/* 9. the RP2350 is powered off for a while, then comes back */
++	stop(&rp);
++	{
++		int gone = 0;
++		for (int i = 0; i < 160 && !gone; i++) {   /* up to ~40 s: 3 missed echoes, then two 6 s Terminate-Requests */
++			ask(&mod, r, sizeof(r), "stats");
++			gone = !strncmp(r, "up=0", 4);
++			if (!gone) usleep(250000);
++		}
++		check("with the RP2350 off, the module notices (LCP echo) and waits for it", gone);
++	}
++	start(&rp, "rp_sim", uart[0], -1);
++	check("when the RP2350 is back, the link comes up again", wait_up(40));
++	ask(&lan, r, sizeof(r), "tcp 192.168.50.1 443");
++	a1 = accepts(443, peer);
++	check("  ...and the forward works again", !strcmp(r, "tcp ok") && a1 == 1);
++	ask(&mod, r, sizeof(r), "stats");
++
++	stop(&rp); stop(&mod); stop(&lan);
++	printf("%s (%d failure%s)\n", failures ? "FAILED" : "module NAT: all passed", failures,
++	       failures == 1 ? "" : "s");
++	return failures ? 1 : 0;
++}
+diff --git a/contrib/cubix/wifi_module/test/nat/lan_inc/lwipopts.h b/contrib/cubix/wifi_module/test/nat/lan_inc/lwipopts.h
+new file mode 100644
+index 0000000..a62ecee
+--- /dev/null
++++ b/contrib/cubix/wifi_module/test/nat/lan_inc/lwipopts.h
+@@ -0,0 +1,22 @@
++/* lwIP options for the LAN host in the C21 NAT test (upstream lwIP) */
++#ifndef LWIPOPTS_H
++#define LWIPOPTS_H
++#define NO_SYS               1
++#define SYS_LIGHTWEIGHT_PROT 0
++#define LWIP_SOCKET          0
++#define LWIP_NETCONN         0
++#define LWIP_IPV4            1
++#define LWIP_IPV6            0
++#define LWIP_TCP             1
++#define LWIP_UDP             1
++#define LWIP_ARP             0
++#define LWIP_DHCP            0
++#define LWIP_DNS             0
++#define MEM_ALIGNMENT        8
++#define MEM_SIZE             (64 * 1024)
++#define MEMP_NUM_SYS_TIMEOUT 16
++#define TCP_MSS              1460
++#define TCP_WND              (4 * TCP_MSS)
++#define TCP_SND_BUF          (4 * TCP_MSS)
++#define LWIP_STATS           0
++#endif
+diff --git a/contrib/cubix/wifi_module/test/nat/lan_sim.c b/contrib/cubix/wifi_module/test/nat/lan_sim.c
+new file mode 100644
+index 0000000..9581b3e
+--- /dev/null
++++ b/contrib/cubix/wifi_module/test/nat/lan_sim.c
+@@ -0,0 +1,56 @@
++/* lan_sim.c - a host on the Wi-Fi network in the C21 NAT test
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Upstream lwIP on the raw-IP link to the module. Its address can be
++   changed to play an allowed or a refused client. Runs TCP and UDP echo
++   services on port 7 that record who reached them.
++   Usage: lan_sim <wifi fd> <control fd> */
++#include "sim_common.h"
++
++static struct listener echo7;
++
++int main(int argc, char **argv)
++{
++	struct netif n;
++	ip4_addr_t ip, mask, gw;
++	char line[300];
++	struct udp_pcb *u;
++
++	if (argc < 3) return 2;
++	raw_fd = atoi(argv[1]); ctl_fd = atoi(argv[2]);
++	sim_nonblock(raw_fd); sim_nonblock(ctl_fd);
++	setvbuf(stdout, NULL, _IONBF, 0);
++
++	lwip_init();
++	IP4_ADDR(&ip, 192, 168, 50, 10); IP4_ADDR(&mask, 255, 255, 255, 0); IP4_ADDR(&gw, 192, 168, 50, 1);
++	netif_add(&n, &ip, &mask, &gw, NULL, raw_netif_init, ip4_input);
++	netif_set_default(&n);   /* everything goes to the module, as a gateway */
++	netif_set_up(&n);
++	listen_on(&echo7, 7);
++	u = udp_new();
++	udp_bind(u, IP_ANY_TYPE, 7);
++	udp_recv(u, udp_echo, NULL);
++
++	for (;;) {
++		raw_poll(&n);
++		probe_poll();
++		if (ctl_poll(line, sizeof(line))) {
++			char a[40]; int port;
++			if (sscanf(line, "setip %39s", a) == 1) {
++				ip4addr_aton(a, &ip);
++				netif_set_ipaddr(&n, &ip);
++				reply("ok");
++			} else if (sscanf(line, "tcp %39s %d", a, &port) == 2) {
++				probe_tcp(a, port);
++			} else if (sscanf(line, "udp %39s %d", a, &port) == 2) {
++				probe_udp(a, port);
++			} else if (!strcmp(line, "peer tcp")) {
++				reply("%u %s", (unsigned)echo7.accepts, echo7.accepts ? ipaddr_ntoa(&echo7.last_peer) : "-");
++			} else if (!strcmp(line, "peer udp")) {
++				reply("%s", ipaddr_ntoa(&udp_last_peer));
++			} else reply("unknown");
++		}
++		sys_check_timeouts();
++		usleep(200);
++	}
++}
+diff --git a/contrib/cubix/wifi_module/test/nat/module_inc/lwipopts.h b/contrib/cubix/wifi_module/test/nat/module_inc/lwipopts.h
+new file mode 100644
+index 0000000..9466fd1
+--- /dev/null
++++ b/contrib/cubix/wifi_module/test/nat/module_inc/lwipopts.h
+@@ -0,0 +1,42 @@
++/* lwIP options for the module side of the C21 host test: esp-lwip built
++ * natively, with the firmware's features (PPP server, IP forwarding, NAPT,
++ * port maps) and the firmware's filter hook. */
++#ifndef LWIPOPTS_H
++#define LWIPOPTS_H
++#define NO_SYS                 1
++#define SYS_LIGHTWEIGHT_PROT   0
++#define LWIP_SOCKET            0
++#define LWIP_NETCONN           0
++#define ESP_LWIP               1
++#define LWIP_IPV4              1
++#define LWIP_IPV6              0
++#define IP_FORWARD             1
++#define IP_NAPT                1
++#define IP_NAPT_PORTMAP        1
++#define LWIP_TCP               1
++#define LWIP_UDP               1
++#define LWIP_ICMP              1
++#define LWIP_DNS               1   /* as in the firmware: PPP passes a DNS server */
++#define LWIP_DHCP              0
++#define LWIP_ARP               0
++#define PPP_SUPPORT            1
++#define PPPOS_SUPPORT          1
++#define PPP_SERVER             1
++#define PPP_IPV4_SUPPORT       1
++#define PPP_IPV6_SUPPORT       0
++#define LWIP_HOOK_FILENAME     "module_hooks.h"
++#define LCP_ECHOINTERVAL       1   /* firmware: 5 s; 1 s keeps the test short */
++#define LCP_MAXECHOFAILS       3
++#define MEM_ALIGNMENT          8
++#define MEM_SIZE               (128 * 1024)
++#define MEMP_NUM_PBUF          64
++#define PBUF_POOL_SIZE         64
++#define MEMP_NUM_TCP_PCB       16
++#define MEMP_NUM_UDP_PCB       8
++#define MEMP_NUM_SYS_TIMEOUT   32
++#define TCP_MSS                1460
++#define TCP_WND                (4 * TCP_MSS)
++#define TCP_SND_BUF            (4 * TCP_MSS)
++#define LWIP_NETIF_STATUS_CALLBACK 1
++#define LWIP_STATS             0
++#endif
+diff --git a/contrib/cubix/wifi_module/test/nat/module_sim.c b/contrib/cubix/wifi_module/test/nat/module_sim.c
+new file mode 100644
+index 0000000..02d1ab8
+--- /dev/null
++++ b/contrib/cubix/wifi_module/test/nat/module_sim.c
+@@ -0,0 +1,81 @@
++/* module_sim.c - the Wi-Fi module in the C21 NAT test
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   esp-lwip built natively, with the firmware's own module_net.c and
++   module_core.c: the PPP server towards the RP2350 on one side, a raw-IP
++   link standing in for Wi-Fi on the other (192.168.50.1/24).
++   Usage: module_sim <uart fd> <wifi fd> <control fd> */
++#include "sim_common.h"
++#include "netif/ppp/pppos.h"
++#include "lwip/lwip_napt.h"
++#include "module_core.h"
++#include "module_net.h"
++
++static int uart_fd;
++static struct core_cfg live, edit;
++
++static void uart_write(const uint8_t *d, size_t len)
++{
++	size_t off = 0;
++	while (off < len) {
++		ssize_t n = write(uart_fd, d + off, len - off);
++		if (n > 0) off += n;
++		else if (n < 0 && errno == EAGAIN) usleep(100);
++		else return;
++	}
++}
++
++int main(int argc, char **argv)
++{
++	struct netif wifi;
++	ip4_addr_t ip, mask, gw, dns;
++	char line[300], out[512];
++	uint8_t b[1024];
++
++	if (argc < 4) return 2;
++	uart_fd = atoi(argv[1]); raw_fd = atoi(argv[2]); ctl_fd = atoi(argv[3]);
++	sim_nonblock(uart_fd); sim_nonblock(raw_fd); sim_nonblock(ctl_fd);
++	setvbuf(stdout, NULL, _IONBF, 0);
++
++	lwip_init();
++	core_defaults(&live);
++	core_set_allow(&live, "192.168.50.0/28");    /* .10 allowed, .99 not */
++	edit = live;
++
++	IP4_ADDR(&ip, 192, 168, 50, 1); IP4_ADDR(&mask, 255, 255, 255, 0); IP4_ADDR(&gw, 0, 0, 0, 0);
++	netif_add(&wifi, &ip, &mask, &gw, NULL, raw_netif_init, ip4_input);
++	netif_set_default(&wifi);
++	netif_set_up(&wifi);
++
++	if (mnet_start(&live, uart_write)) { fprintf(stderr, "module: PPP server failed\n"); return 3; }
++	IP4_ADDR(&dns, 192, 168, 50, 53);
++	mnet_wan_changed(ip.addr, dns.addr);
++
++	for (;;) {
++		ssize_t n = read(uart_fd, b, sizeof(b));
++		if (n > 0) mnet_uart_input(b, (size_t)n);
++		else if (n == 0) { /* RP2350 side closed: keep serving; a new one may appear */ }
++		raw_poll(&wifi);
++		if (ctl_poll(line, sizeof(line))) {
++			if (!strncmp(line, "console ", 8)) {
++				int rc = core_console(&edit, line + 8, out, sizeof(out));
++				if (rc == 1) { live = edit; mnet_apply_forwards(); }
++				out[strcspn(out, "\n")] = 0;
++				reply("%d %s", rc, out);
++			} else if (!strcmp(line, "stats")) {
++				struct mnet_stats s;
++				mnet_get_stats(&s);
++				reply("up=%d ppp_ups=%u allowed=%u dropped=%u applied=%u", mnet_ppp_up(),
++				      (unsigned)s.ppp_ups, (unsigned)s.allowed, (unsigned)s.dropped,
++				      (unsigned)s.fwd_applied);
++			} else if (!strcmp(line, "portmaps")) {
++				/* how many port-map entries exist for 443 (duplicates show) */
++				u32_t ma, da; u16_t dp; int cnt = 0;
++				if (ip_portmap_get(IP_PROTO_TCP, 443, &ma, &da, &dp)) cnt = 1;
++				reply("443=%d", cnt);
++			} else reply("unknown");
++		}
++		sys_check_timeouts();
++		usleep(200);
++	}
++}
+diff --git a/contrib/cubix/wifi_module/test/nat/rp_sim.c b/contrib/cubix/wifi_module/test/nat/rp_sim.c
+new file mode 100644
+index 0000000..c0b5319
+--- /dev/null
++++ b/contrib/cubix/wifi_module/test/nat/rp_sim.c
+@@ -0,0 +1,83 @@
++/* rp_sim.c - the RP2350 controller in the C21 NAT test
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   The firmware's real PPP client (src/netlink_ppp.c, C18) on upstream lwIP,
++   with listeners standing in for HTTPS (443), SSH (22) and an unforwarded
++   service (80). Each records how many connections it accepted and the last
++   client address.
++   Usage: rp_sim <uart fd> <control fd> */
++#include "sim_common.h"
++#include "lwip/dns.h"
++#include "netlink.h"
++#include "netlink_port.h"
++
++static int uart_fd;
++
++void netlink_lwip_lock(void) {}
++void netlink_lwip_unlock(void) {}
++void netlink_port_init(void) {}
++int netlink_port_read(uint8_t *b, int n) { ssize_t r = read(uart_fd, b, n); return r > 0 ? (int)r : 0; }
++void netlink_port_write(const uint8_t *b, int n)
++{
++	int off = 0;
++	while (off < n) {
++		ssize_t r = write(uart_fd, b + off, n - off);
++		if (r > 0) off += r;
++		else if (r < 0 && errno == EAGAIN) usleep(100);
++		else return;
++	}
++}
++uint32_t netlink_port_overruns(void) { return 0; }
++
++static struct listener https, ssh, other;
++
++static struct listener *by_port(int port)
++{
++	return port == 443 ? &https : port == 22 ? &ssh : port == 80 ? &other : NULL;
++}
++
++int main(int argc, char **argv)
++{
++	char line[300];
++	struct netlink_status st;
++
++	if (argc < 3) return 2;
++	uart_fd = atoi(argv[1]); ctl_fd = atoi(argv[2]);
++	sim_nonblock(uart_fd); sim_nonblock(ctl_fd);
++	setvbuf(stdout, NULL, _IONBF, 0);
++
++	netlink_init();
++	listen_on(&https, 443);
++	listen_on(&ssh, 22);
++	listen_on(&other, 80);
++	{
++		struct udp_pcb *u = udp_new();
++		udp_bind(u, IP_ANY_TYPE, 7);
++		udp_recv(u, udp_echo, NULL);
++	}
++
++	for (;;) {
++		netlink_poll();
++		probe_poll();
++		if (ctl_poll(line, sizeof(line))) {
++			char ip[40]; int port;
++			if (!strcmp(line, "up")) {
++				netlink_get_status(&st);
++				reply("%s %s", st.state == NETLINK_UP ? "up" : "down",
++				      ip4addr_ntoa(netif_ip4_addr(netif_default ? netif_default : netif_list)));
++			} else if (!strcmp(line, "dns")) {
++				reply("%s", ipaddr_ntoa(dns_getserver(0)));
++			} else if (!strcmp(line, "peer udp")) {
++				reply("%s", ipaddr_ntoa(&udp_last_peer));
++			} else if (sscanf(line, "peer %d", &port) == 1 && by_port(port)) {
++				struct listener *l = by_port(port);
++				reply("%u %s", (unsigned)l->accepts, l->accepts ? ipaddr_ntoa(&l->last_peer) : "-");
++			} else if (sscanf(line, "tcp %39s %d", ip, &port) == 2) {
++				probe_tcp(ip, port);
++			} else if (sscanf(line, "udp %39s %d", ip, &port) == 2) {
++				probe_udp(ip, port);
++			} else reply("unknown");
++		}
++		usleep(200);
++	}
++}
+diff --git a/contrib/cubix/wifi_module/test/nat/run.sh b/contrib/cubix/wifi_module/test/nat/run.sh
+new file mode 100755
+index 0000000..f3a5903
+--- /dev/null
++++ b/contrib/cubix/wifi_module/test/nat/run.sh
+@@ -0,0 +1,60 @@
++#!/bin/sh
++# run.sh - C21 Wi-Fi module NAT test: RP2350 (real C18 PPP client) <-PPP->
++# module (esp-lwip's NAPT and PPP server, the firmware's module_net.c and
++# module_core.c) <-Wi-Fi-> a LAN host. Needs PICO_SDK_PATH (upstream lwIP)
++# and IDF_PATH (ESP-IDF v5.4, for esp-lwip); skipped otherwise.
++# SPDX-License-Identifier: GPL-3.0-or-later
++set -e
++here=$(cd "$(dirname "$0")" && pwd)
++mod=$here/../../main
++fork=$here/../../../../..
++src=$fork/src
++UL=${PICO_SDK_PATH:-}/lib/lwip
++EL=${IDF_PATH:-}/components/lwip/lwip
++if [ -z "${PICO_SDK_PATH:-}" ] || [ -z "${IDF_PATH:-}" ] || [ ! -f "$UL/src/core/tcp.c" ] || [ ! -f "$EL/src/core/ipv4/ip4_napt.c" ]; then
++	echo "module NAT test skipped: needs PICO_SDK_PATH and IDF_PATH (ESP-IDF v5.4)"
++	exit 0
++fi
++CC=${CC:-cc}
++w=$(mktemp -d)
++trap 'rm -rf "$w"' EXIT
++cache=${NAT_TEST_CACHE:-$w}
++mkdir -p "$cache/esp" "$cache/rp" "$cache/lan"
++arch=$fork/contrib/cubix/netlink_test
++
++build_lwip() { # out-dir lwip-root include-flags sources...
++	d=$1; root=$2; inc=$3; shift 3
++	objs=""
++	for f in "$@"; do
++		o=$d/$(echo "$f" | tr '/' '_').o
++		[ -f "$o" ] || $CC -O1 -w $inc -I"$root/src/include" -c "$f" -o "$o"
++		objs="$objs $o"
++	done
++	echo "$objs"
++}
++
++# module: esp-lwip, natively, with the firmware's options and hook
++minc="-I$here/module_inc -I$mod -I$arch ${NAT_TEST_CFLAGS:-}"
++mobjs=$(build_lwip "$cache/esp" "$EL" "$minc" "$EL"/src/core/*.c "$EL"/src/core/ipv4/*.c "$EL"/src/netif/ppp/*.c "$EL"/src/netif/ppp/polarssl/*.c)
++cp "${MODULE_NET_SRC:-$mod/module_net.c}" "$w/module_net.c"
++$CC -O1 -Wall -Wextra -Werror -Wno-unused-parameter $minc -I"$EL/src/include" -c "$w/module_net.c" -o "$w/module_net.o"
++$CC -O1 -Wall -Wextra -Werror -D_DEFAULT_SOURCE $minc -c "${MODULE_CORE_SRC:-$mod/module_core.c}" -o "$w/module_core.o"
++$CC -O1 -Wall -Wextra -Werror -Wno-unused-function $minc -I"$EL/src/include" -c "$here/module_sim.c" -o "$w/module_sim.o"
++$CC -o "$w/module_sim" "$w/module_sim.o" "$w/module_net.o" "$w/module_core.o" $mobjs
++
++# RP2350: upstream lwIP with the firmware's netlink options and PPP client
++rdefs="-DNETLINK_HOST_TEST -DNETLINK_LCP_ECHO_S=1 -DNETLINK_PPP=1"
++rinc="$rdefs -I$arch -I$src"
++robjs=$(build_lwip "$cache/rp" "$UL" "$rinc" "$UL"/src/core/*.c "$UL"/src/core/ipv4/*.c "$UL"/src/netif/ppp/*.c "$UL"/src/netif/ppp/polarssl/*.c)
++$CC -O1 -Wall -Wextra -Werror $rinc -I"$UL/src/include" -c "$src/netlink_ppp.c" -o "$w/netlink_ppp.o"
++$CC -O1 -Wall -Wextra -Werror -Wno-unused-function $rinc -I"$UL/src/include" -c "$here/rp_sim.c" -o "$w/rp_sim.o"
++$CC -o "$w/rp_sim" "$w/rp_sim.o" "$w/netlink_ppp.o" $robjs
++
++# LAN host: upstream lwIP, IPv4/TCP/UDP only
++linc="-I$here/lan_inc -I$arch"
++lobjs=$(build_lwip "$cache/lan" "$UL" "$linc" "$UL"/src/core/*.c "$UL"/src/core/ipv4/*.c)
++$CC -O1 -Wall -Wextra -Werror -Wno-unused-function $linc -I"$UL/src/include" -c "$here/lan_sim.c" -o "$w/lan_sim.o"
++$CC -o "$w/lan_sim" "$w/lan_sim.o" $lobjs
++
++$CC -O1 -Wall -Wextra -Werror -o "$w/driver" "$here/driver.c"
++timeout 300 "$w/driver" "$w"
+diff --git a/contrib/cubix/wifi_module/test/nat/sim_common.h b/contrib/cubix/wifi_module/test/nat/sim_common.h
+new file mode 100644
+index 0000000..d416cc6
+--- /dev/null
++++ b/contrib/cubix/wifi_module/test/nat/sim_common.h
+@@ -0,0 +1,223 @@
++/* sim_common.h - shared helpers for the C21 NAT test programs
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Included once by each simulator, after its lwIP headers:
++   - a point-to-point raw-IP netif over a SOCK_SEQPACKET socket (one IP
++     packet per message), standing in for Wi-Fi;
++   - a line-based control channel to the test driver;
++   - TCP/UDP probe helpers. */
++#ifndef SIM_COMMON_H
++#define SIM_COMMON_H
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "lwip/init.h"
++#include "lwip/netif.h"
++#include "lwip/pbuf.h"
++#include "lwip/tcp.h"
++#include "lwip/udp.h"
++#include "lwip/timeouts.h"
++
++u32_t sys_now(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (u32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
++}
++u32_t sys_jiffies(void) { return sys_now(); }
++
++static void sim_nonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
++
++/* ---- raw-IP link ---- */
++static int raw_fd = -1;
++
++static err_t raw_output(struct netif *n, struct pbuf *p, const ip4_addr_t *ip)
++{
++	static u8_t buf[2048];
++	u16_t len = pbuf_copy_partial(p, buf, sizeof(buf), 0);
++	(void)n; (void)ip;
++	if (send(raw_fd, buf, len, MSG_DONTWAIT) < 0) { /* full: drop, as a radio would */ }
++	return ERR_OK;
++}
++
++static err_t raw_netif_init(struct netif *n)
++{
++	n->name[0] = 'w'; n->name[1] = 'l';
++	n->output = raw_output;
++	n->mtu = 1500;
++	n->flags = NETIF_FLAG_LINK_UP;
++	return ERR_OK;
++}
++
++static void raw_poll(struct netif *n)
++{
++	static u8_t buf[2048];
++	ssize_t len;
++	while ((len = recv(raw_fd, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
++		struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
++		if (!p) return;
++		pbuf_take(p, buf, (u16_t)len);
++		if (n->input(p, n) != ERR_OK) pbuf_free(p);
++	}
++}
++
++/* ---- control channel ---- */
++static int ctl_fd = -1;
++static char ctl_buf[512];
++static size_t ctl_len;
++
++static void reply(const char *fmt, ...)
++{
++	char b[512]; va_list ap;
++	va_start(ap, fmt); vsnprintf(b, sizeof(b) - 2, fmt, ap); va_end(ap);
++	strcat(b, "\n");
++	if (write(ctl_fd, b, strlen(b)) < 0) exit(0);
++}
++
++/* returns 1 and fills line when a full command line arrived */
++static int ctl_poll(char *line, size_t len)
++{
++	char *nl;
++	ssize_t n = read(ctl_fd, ctl_buf + ctl_len, sizeof(ctl_buf) - 1 - ctl_len);
++	if (n == 0) exit(0);   /* driver gone */
++	if (n > 0) { ctl_len += n; ctl_buf[ctl_len] = 0; }
++	if (!(nl = strchr(ctl_buf, '\n'))) return 0;
++	*nl = 0;
++	strncpy(line, ctl_buf, len - 1);
++	line[len - 1] = 0;
++	memmove(ctl_buf, nl + 1, strlen(nl + 1) + 1);
++	ctl_len = strlen(ctl_buf);
++	return 1;
++}
++
++/* ---- servers that record who connected ---- */
++struct listener { u16_t port; u32_t accepts; ip_addr_t last_peer; };
++
++static err_t echo_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
++{
++	(void)arg; (void)err;
++	if (!p) { tcp_arg(pcb, NULL); tcp_close(pcb); return ERR_OK; }
++	for (struct pbuf *q = p; q; q = q->next) tcp_write(pcb, q->payload, q->len, TCP_WRITE_FLAG_COPY);
++	tcp_output(pcb);
++	tcp_recved(pcb, p->tot_len);
++	pbuf_free(p);
++	return ERR_OK;
++}
++
++static err_t echo_accept(void *arg, struct tcp_pcb *pcb, err_t err)
++{
++	struct listener *l = arg;
++	if (err != ERR_OK || !pcb) return ERR_VAL;
++	l->accepts++;
++	ip_addr_copy(l->last_peer, pcb->remote_ip);
++	tcp_recv(pcb, echo_recv);
++	return ERR_OK;
++}
++
++static void listen_on(struct listener *l, u16_t port)
++{
++	struct tcp_pcb *pcb = tcp_new();
++	l->port = port;
++	tcp_bind(pcb, IP_ANY_TYPE, port);
++	pcb = tcp_listen(pcb);
++	tcp_arg(pcb, l);
++	tcp_accept(pcb, echo_accept);
++}
++
++/* UDP echo that records the sender */
++static ip_addr_t udp_last_peer;
++static void udp_echo(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port)
++{
++	(void)arg;
++	ip_addr_copy(udp_last_peer, *addr);
++	udp_sendto(pcb, p, addr, port);
++	pbuf_free(p);
++}
++
++/* ---- client probes: result is reported when known ---- */
++static struct { int active; struct tcp_pcb *pcb; u32_t deadline; int udp; struct udp_pcb *upcb; } probe;
++
++static void probe_done(const char *result)
++{
++	if (probe.pcb) {
++		tcp_arg(probe.pcb, NULL); tcp_err(probe.pcb, NULL); tcp_recv(probe.pcb, NULL);
++		tcp_abort(probe.pcb);
++		probe.pcb = NULL;
++	}
++	if (probe.upcb) { udp_remove(probe.upcb); probe.upcb = NULL; }
++	probe.active = 0;
++	reply("%s", result);
++}
++
++static err_t probe_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
++{
++	(void)arg; (void)err;
++	if (!p) { probe_done("tcp closed"); return ERR_ABRT; }
++	tcp_recved(pcb, p->tot_len);
++	pbuf_free(p);
++	probe_done("tcp ok");
++	return ERR_ABRT;
++}
++
++static void probe_err(void *arg, err_t err)
++{
++	(void)arg;
++	probe.pcb = NULL;
++	probe_done(err == ERR_RST ? "tcp refused" : "tcp error");
++}
++
++static err_t probe_connected(void *arg, struct tcp_pcb *pcb, err_t err)
++{
++	(void)arg; (void)err;
++	tcp_write(pcb, "hello\n", 6, TCP_WRITE_FLAG_COPY);
++	tcp_output(pcb);
++	return ERR_OK;
++}
++
++static void probe_tcp(const char *ip, int port)
++{
++	ip_addr_t a;
++	ipaddr_aton(ip, &a);
++	probe.pcb = tcp_new();
++	probe.active = 1; probe.deadline = sys_now() + 4000;
++	tcp_err(probe.pcb, probe_err);
++	tcp_recv(probe.pcb, probe_recv);
++	if (tcp_connect(probe.pcb, &a, (u16_t)port, probe_connected) != ERR_OK)
++		probe_done("tcp error");
++}
++
++static void probe_udp_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port)
++{
++	(void)arg; (void)pcb; (void)addr; (void)port;
++	pbuf_free(p);
++	probe_done("udp ok");
++}
++
++static void probe_udp(const char *ip, int port)
++{
++	ip_addr_t a;
++	struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, 5, PBUF_RAM);
++	ipaddr_aton(ip, &a);
++	pbuf_take(p, "ping\n", 5);
++	probe.upcb = udp_new();
++	probe.active = 1; probe.deadline = sys_now() + 4000;
++	udp_recv(probe.upcb, probe_udp_recv, NULL);
++	udp_sendto(probe.upcb, p, &a, (u16_t)port);
++	pbuf_free(p);
++}
++
++static void probe_poll(void)
++{
++	if (probe.active && (int32_t)(sys_now() - probe.deadline) > 0)
++		probe_done(probe.upcb ? "udp timeout" : "tcp timeout");
++}
++
++#endif
+diff --git a/contrib/cubix/wifi_module/test/run_core.sh b/contrib/cubix/wifi_module/test/run_core.sh
+new file mode 100755
+index 0000000..1774c4e
+--- /dev/null
++++ b/contrib/cubix/wifi_module/test/run_core.sh
+@@ -0,0 +1,10 @@
++#!/bin/sh
++# run_core.sh - C21 module_core.c unit test (plain C, no SDKs needed)
++# SPDX-License-Identifier: GPL-3.0-or-later
++set -e
++here=$(cd "$(dirname "$0")" && pwd)
++w=$(mktemp -d)
++trap 'rm -rf "$w"' EXIT
++${CC:-cc} -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I"$here/../main" \
++	"${MODULE_CORE_SRC:-$here/../main/module_core.c}" "$here/core_test.c" -o "$w/t"
++"$w/t"
+-- 
+2.43.0
+
