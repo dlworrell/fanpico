@@ -15,7 +15,9 @@
      first boot. Changes to settings are made over SSH (or USB).
    - Telnet is removed entirely: no server, no SYS:TELNET commands. SNMP
      is not built.
-   - MQTT: publish only, over TLS only; nothing received is acted on.
+   - MQTT: publish only, over TLS only, and only to a broker whose
+     certificate chains to the CA loaded with SYS:MQTT:CA and matches its
+     name; nothing received is acted on.
    Who may reach HTTPS and SSH is limited by the Wi-Fi module's port
    forwards (C20). SSH also honours its own allow-list (SYS:SSH:ACLS).
 */
@@ -200,11 +202,14 @@ void network_poll()
 		log_msg(LOG_INFO, "Network initialization complete.%s",
 			(rebooted_by_watchdog ? " [Rebooted by watchdog]" : ""));
 		if (strlen(cfg->mqtt_server) > 0) {
-			if (cfg->mqtt_tls)
-				fanpico_setup_mqtt_client();
-			else
+			if (!cfg->mqtt_tls)
 				log_msg(LOG_ERR, "MQTT not started: TLS is required in this"
 					" build (SYS:MQTT:TLS 1)");
+			else if (flash_file_size(MQTT_CA_FILE) <= 0)
+				log_msg(LOG_ERR, "MQTT not started: the broker's CA certificate"
+					" is required in this build (SYS:MQTT:CA)");
+			else
+				fanpico_setup_mqtt_client();
 		}
 	}
 	if (time_passed(&uptime_t, 3600 * 1000)) {

@@ -29,7 +29,16 @@
 #else
 #define MEM_SIZE                    16384
 #endif
+#if NETLINK_SERVICES
+/* C22: TLS over TCP takes two altcp pcbs per connection and per listener,
+ * and lwIP sizes that pool from MEMP_NUM_TCP_PCB. With 8, the HTTPS
+ * listener plus MQTT left room for only two HTTPS connections, fewer than
+ * a browser opens at once. (The Pico W build uses 32 TCP pcbs.) */
+#define MEMP_NUM_TCP_PCB            16
+#define MEMP_NUM_ALTCP_PCB          (2 * MEMP_NUM_TCP_PCB + 2 * MEMP_NUM_TCP_PCB_LISTEN)
+#else
 #define MEMP_NUM_TCP_PCB            8
+#endif
 #define MEMP_NUM_TCP_PCB_LISTEN     4
 #define MEMP_NUM_TCP_SEG            32
 #define MEMP_NUM_UDP_PCB            4
@@ -107,6 +116,16 @@ extern uint16_t fanpico_https_server_port;
 #define LWIP_ALTCP                        1
 #define LWIP_ALTCP_TLS                    1
 #define LWIP_ALTCP_TLS_MBEDTLS            1
+/* C22: certificate checking. lwIP applies one auth mode to servers and
+ * clients alike, defaulting to OPTIONAL: a TLS client then connects even
+ * when the server's certificate fails to verify. This macro is expanded
+ * inside altcp_tls_create_config(int is_server, ...) (both lwIP's
+ * altcp_tls_mbedtls.c and the Pico SDK's patched copy, which the firmware
+ * builds), so is_server picks the mode: clients (MQTT) must verify the
+ * server's certificate; the HTTPS server asks browsers for no
+ * certificate. If that function changes, this fails to compile. */
+#define ALTCP_MBEDTLS_AUTHMODE \
+	(is_server ? MBEDTLS_SSL_VERIFY_NONE : MBEDTLS_SSL_VERIFY_REQUIRED)
 
 #define HTTPD_ENABLE_HTTPS                1
 #define HTTPD_FSDATA_FILE                 "fanpico_fsdata.c"

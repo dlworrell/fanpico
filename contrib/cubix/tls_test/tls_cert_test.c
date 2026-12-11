@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include "fanpico.h"
 #include "mbedtls/x509_crt.h"
+#include "mbedtls/platform_time.h"
 
 static struct fanpico_config config = { "cubix-k80" };
 const struct fanpico_config *cfg = &config;
@@ -77,6 +78,8 @@ int mbedtls_hardware_poll(void *data, unsigned char *out, size_t len, size_t *ol
 	if (fp) fclose(fp);
 	return *olen == len ? 0 : -1;
 }
+/* MBEDTLS_PLATFORM_MS_TIME_ALT (firmware config): the SDK supplies this */
+mbedtls_ms_time_t mbedtls_ms_time(void) { return 0; }
 
 int main(int argc, char **argv)
 {

@@ -2178,6 +2178,58 @@ static int cmd_tls_csr(const char *cmd, const char *args, int query, struct prev
 	return (tls_print_csr() ? 2 : 0);
 }
 
+/* SYStem:MQTT:CA  ->  paste the MQTT broker's CA certificate (PEM);
+ * SYStem:MQTT:CA?  shows it; SYStem:MQTT:CA DELETE removes it.
+ * The netlink build connects to the broker only if its certificate chains
+ * to this CA and matches the broker's name (CUBIX K80, C22). */
+static int cmd_mqtt_ca(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	uint32_t buf_len = 8192, file_size;
+	char *buf;
+	int res = 0;
+
+	if (query) {
+		if (flash_read_file(&buf, &file_size, MQTT_CA_FILE) == 0 && buf) {
+			tls_check_ca_pem(buf);
+			printf("%s\n", buf);
+			free(buf);
+			return 0;
+		}
+		printf("No MQTT broker CA certificate.\n");
+		return 2;
+	}
+	if (!strncasecmp(args, "DELETE", 7)) {
+		res = flash_delete_file(MQTT_CA_FILE);
+		if (res == -2) {
+			printf("No MQTT broker CA certificate.\n");
+			return 0;
+		}
+		printf(res ? "Failed to delete: %d\n" : "MQTT broker CA certificate deleted.\n", res);
+		return res ? 2 : 0;
+	}
+	if ((buf = malloc(buf_len)) == NULL)
+		return 2;
+	buf[0] = 0;
+#if WATCHDOG_ENABLED
+	watchdog_disable();
+#endif
+	printf("Paste the MQTT broker's CA certificate in PEM format:\n");
+	if (read_pem_file(buf, buf_len, 5000, false) != 1 || tls_check_ca_pem(buf) != 0) {
+		printf("Invalid certificate, not saved.\n");
+		res = 2;
+	} else if (flash_write_file(buf, strlen(buf) + 1, MQTT_CA_FILE)) {
+		printf("Failed to save the certificate.\n");
+		res = 2;
+	} else {
+		printf("MQTT broker CA certificate saved; it is used after a reboot.\n");
+	}
+#if WATCHDOG_ENABLED
+	watchdog_enable(WATCHDOG_REBOOT_DELAY, 1);
+#endif
+	free(buf);
+	return res;
+}
+
 /* SYStem:TLS:STATus?  ->  issuer, type, validity, fingerprint, key match */
 static int cmd_tls_status(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
 {
@@ -2973,6 +3025,9 @@ const struct cmd_t mqtt_commands[] = {
 	{ "PASSword",  4, NULL,              cmd_mqtt_pass },
 	{ "SCPI",      4, NULL,              cmd_mqtt_allow_scpi },
 #if TLS_SUPPORT
+#if NETLINK_PPP
+	{ "CA",        2, NULL,              cmd_mqtt_ca },
+#endif
 	{ "TLS",       3, NULL,              cmd_mqtt_tls },
 #endif
 	{ "HA",        2, mqtt_ha_commands, NULL },

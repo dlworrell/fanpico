@@ -585,11 +585,14 @@ int read_pem_file(char *buf, uint32_t size, uint32_t timeout, bool append);
 #ifdef WIFI_SUPPORT
 struct altcp_tls_config* tls_server_config();
 #if NETLINK_PPP
+/* MQTT broker CA certificate, PEM (CUBIX K80, C22) */
+#define MQTT_CA_FILE "mqtt-ca.pem"
 /* tls_cert.c (CUBIX K80, C20) */
 int tls_ensure_server_cert(void);
 int tls_check_pair(void);
 int tls_print_csr(void);
 int tls_print_status(void);
+int tls_check_ca_pem(const char *pem);
 #endif
 #endif
 

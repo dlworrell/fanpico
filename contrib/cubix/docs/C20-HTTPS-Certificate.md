@@ -83,7 +83,9 @@ credentials off the device.
 ### `contrib/cubix/tls_test/` (new)
 
 The real `src/tls_cert.c` runs on the real mbedTLS (the SDK's copy, built
-with the firmware's own `mbedtls_config.h`). "Flash" is a directory, so
+with the firmware's own `mbedtls_config.h`). *Correction (C22): when this
+note was first written the test actually loaded mbedTLS's default config;
+it now uses the firmware's, and still passes.* "Flash" is a directory, so
 OpenSSL can check every result independently.
 
 | Area | Checks | Result |

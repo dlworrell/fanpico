@@ -26,6 +26,7 @@ is still required.
 | C18 | PPP link to an external Wi-Fi module on UART0 (GP28/GP29), `SYS:NETLINK?`; heartbeat reservation moves to GP26 | `src/netlink*`, `netlink_test/`, `docs/` |
 | C19 | HTTPS, SSH and MQTT over the link: HTTPS only, SSH keys only with host keys made on first boot, Telnet removed, MQTT publish-only over TLS | `src/network_netlink.c`, `src/sshd.c`, `sshd_sim.c`, `policy_check.sh`, `docs/` |
 | C20 | HTTPS certificate: self-signed on first boot; `SYS:TLS:CSR?` for a provider's certificate; `SYS:TLS:STATUS?` | `src/tls_cert.c`, `tls_test/`, `docs/` |
+| C22 | MQTT broker verification: CA required (`SYS:MQTT:CA`), name checked, no plain-TCP fallback; TLS client checking made mandatory; connection slots sized for TLS | `src/mqtt.c`, `mqtt_tls_test/`, `docs/` |
 
 ## Tests
 
@@ -48,6 +49,10 @@ image for code that must not be in it (plain HTTP, Telnet, SNMP).
 `contrib/cubix/tls_test/run.sh` (run by `run_tests.sh`) runs the real
 `src/tls_cert.c` on the real mbedTLS and checks the certificates and CSRs
 with OpenSSL. It needs `PICO_SDK_PATH` and `openssl`.
+
+`contrib/cubix/mqtt_tls_test/run.sh` (run by `run_tests.sh`) connects the
+real lwIP MQTT client over the real PPP link to four test brokers: only the
+one with the trusted CA and the right name may connect.
 
 `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
 from datasheet values; it exits non-zero if a check fails.

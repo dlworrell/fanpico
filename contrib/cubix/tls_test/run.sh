@@ -18,8 +18,12 @@ trap 'rm -rf "$w"' EXIT
 # TLS_CERT_SRC=<file> tests another copy of tls_cert.c (mutation checks)
 cache=${TLS_TEST_CACHE:-$w}
 mkdir -p "$cache"
-defs="-DNETLINK_PPP=1 -DMBEDTLS_CONFIG_FILE=\"mbedtls_config.h\""
-inc="-I$here/stubs -I$src -I$MBED/include -I$MBED/library"
+# Same config route as the firmware: pico_mbedtls_config.h includes
+# src/mbedtls_config.h. (Naming mbedtls_config.h directly would pick up
+# mbedTLS's own default config from its include directory instead.)
+PMB=$PICO_SDK_PATH/src/rp2_common/pico_mbedtls/include
+defs="-DNETLINK_PPP=1 -DMBEDTLS_CONFIG_FILE=\"pico_mbedtls_config.h\""
+inc="-I$here/stubs -I$src -I$PMB -I$MBED/include -I$MBED/library"
 objs=""
 for f in "$MBED"/library/*.c; do
 	o=$cache/$(basename "$f" .c).o
@@ -29,7 +33,7 @@ done
 # compile a copy beside the stubs, so its "fanpico.h" is the stub
 cp "${TLS_CERT_SRC:-$src/tls_cert.c}" "$w/tls_cert.c"
 cp "$here/stubs/fanpico.h" "$here/stubs/util_rp2.h" "$w/"
-$CC -O1 -Wall -Wextra -Werror $defs -I"$w" -I"$src" -I"$MBED/include" -I"$MBED/library" \
+$CC -O1 -Wall -Wextra -Werror $defs -I"$w" -I"$src" -I"$PMB" -I"$MBED/include" -I"$MBED/library" \
 	-c "$w/tls_cert.c" -o "$w/tls_cert.o"
 $CC -O1 -Wall -Wextra -Werror $defs $inc -c "$here/tls_cert_test.c" -o "$w/test.o"
 $CC -o "$w/t" "$w/test.o" "$w/tls_cert.o" $objs

@@ -18,6 +18,9 @@
 # 8. tls_test:          the real src/tls_cert.c on the real mbedTLS: first-boot
 #    self-signed certificate, CSR, provider certificate, checked with
 #    OpenSSL (needs PICO_SDK_PATH and openssl, skipped otherwise).
+# 9. mqtt_tls_test:     the real lwIP MQTT client and TLS layer over the real
+#    PPP client, against four test brokers: only the one with the trusted CA
+#    and the right name gets the connection (and the password).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../src
@@ -65,3 +68,5 @@ $CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign
 "$here/netlink_test/build.sh"
 
 "$here/tls_test/run.sh"
+
+"$here/mqtt_tls_test/run.sh"

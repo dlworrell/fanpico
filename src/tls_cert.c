@@ -308,6 +308,32 @@ int tls_print_csr(void)
 	return res;
 }
 
+/* C22: check a pasted MQTT broker CA certificate and show what it is.
+ * Returns 0 if it parses as an X.509 certificate. */
+int tls_check_ca_pem(const char *pem)
+{
+	mbedtls_x509_crt crt;
+	char buf[160];
+	int res;
+
+	mbedtls_x509_crt_init(&crt);
+	res = mbedtls_x509_crt_parse(&crt, (const unsigned char *)pem, strlen(pem) + 1);
+	if (res == 0) {
+		mbedtls_x509_dn_gets(buf, sizeof(buf), &crt.subject);
+		printf("CA subject:  %s\n", buf);
+		printf("Valid:       %04d-%02d-%02d to %04d-%02d-%02d\n",
+		       crt.valid_from.year, crt.valid_from.mon, crt.valid_from.day,
+		       crt.valid_to.year, crt.valid_to.mon, crt.valid_to.day);
+		if (!crt.MBEDTLS_PRIVATE(ca_istrue))
+			printf("Note: not marked as a CA certificate; it can only be used if"
+			       " the broker presents exactly this certificate's issuer chain.\n");
+	} else {
+		printf("Not a valid certificate (-0x%04x).\n", -res);
+	}
+	mbedtls_x509_crt_free(&crt);
+	return res;
+}
+
 int tls_print_status(void)
 {
 	mbedtls_x509_crt crt;
