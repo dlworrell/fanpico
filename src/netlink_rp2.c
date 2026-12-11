@@ -20,6 +20,7 @@
 #include "hardware/uart.h"
 #include "hardware/irq.h"
 #include "hardware/sync.h"
+#include "pico/mutex.h"
 
 #include "lwip/sys.h"
 
@@ -47,6 +48,22 @@ static volatile uint32_t rx_head, rx_tail;   /* head: IRQ writes; tail: loop rea
 static volatile uint32_t tx_head, tx_tail;   /* head: loop writes; tail: IRQ reads */
 static volatile uint32_t rx_overruns;        /* ring full, or UART FIFO overrun */
 static uint32_t tx_drops;
+
+/* lwIP lock: recursive, so lwIP callbacks running inside netlink_poll()
+ * can call code that takes it again. Core1 code that logs to syslog waits
+ * here while core0 is inside lwIP, as it waits on the radio driver's lock
+ * in the Pico W builds. */
+auto_init_recursive_mutex(lwip_mutex);
+
+void netlink_lwip_lock(void)
+{
+	recursive_mutex_enter_blocking(&lwip_mutex);
+}
+
+void netlink_lwip_unlock(void)
+{
+	recursive_mutex_exit(&lwip_mutex);
+}
 
 
 /* lwIP NO_SYS hooks (the SDK's pico_lwip_nosys needs async_context,

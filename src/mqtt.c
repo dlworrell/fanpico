@@ -25,7 +25,7 @@
 #include <assert.h>
 #include "pico/stdlib.h"
 #include "cJSON.h"
-#ifdef LIB_PICO_CYW43_ARCH
+#if defined(LIB_PICO_CYW43_ARCH) || NETLINK_PPP
 #include "pico/cyw43_arch.h"
 #include "lwip/dns.h"
 #include "lwip/apps/mqtt.h"
@@ -194,6 +194,15 @@ static void incoming_fanpico_cmd(const u8_t *data, u16_t len)
 	cmd[l] = 0;
 
 
+#if NETLINK_PPP
+	/* CUBIX K80 (C19): nothing received over MQTT is acted on, whatever
+	 * the configuration says. That includes WRITE:VSENSOR, which would let
+	 * a broker feed a fake temperature into fan control. */
+	log_msg(LOG_NOTICE, "MQTT commands disabled in this build: '%s'",
+		mask_password_command(cmd, masked_cmd, sizeof(masked_cmd)));
+	return;
+#endif
+
 	/* Check if should be command allowed */
 	if (!cfg->mqtt_allow_scpi) {
 		if (strncasecmp(cmd, "WRITE:", 6)) {
@@ -246,12 +255,14 @@ static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t f
 	}
 }
 
+#if !NETLINK_PPP
 static void mqtt_sub_request_cb(void *arg, err_t result)
 {
 	if (result != ERR_OK) {
 		log_msg(LOG_WARNING, "MQTT failed to subscribe command topic: %d", result);
 	}
 }
+#endif
 
 static void mqtt_ha_sub_request_cb(void *arg, err_t result)
 {
@@ -268,6 +279,7 @@ static void mqtt_connection_cb(mqtt_client_t *client, void *arg, mqtt_connection
 		log_msg(LOG_INFO, "MQTT connected to %s:%u", ipaddr_ntoa(&mqtt_server_ip),
 			mqtt_server_port);
 		mqtt_set_inpub_callback(client, mqtt_incoming_publish_cb, mqtt_incoming_data_cb, arg);
+#if !NETLINK_PPP  /* netlink build (C19): commands are refused, so do not subscribe */
 		if (strlen(cfg->mqtt_cmd_topic) > 0) {
 			/* Subscribe to command topic */
 			log_msg(LOG_INFO, "MQTT subscribe to command topic: %s", cfg->mqtt_cmd_topic);
@@ -277,6 +289,7 @@ static void mqtt_connection_cb(mqtt_client_t *client, void *arg, mqtt_connection
 				log_msg(LOG_WARNING, "MQTT subscribe failed: %d", err);
 			}
 		}
+#endif
 		if (strlen(cfg->mqtt_ha_discovery_prefix) > 0) {
 			/* Subscribe to Home Assistant Birth topic */
 			snprintf(mqtt_ha_birth_topic, sizeof(mqtt_ha_birth_topic), "%s/status",

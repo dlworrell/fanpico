@@ -12,6 +12,9 @@
 # 6. netlink_test:      the real src/netlink_ppp.c against an independent lwIP
 #    PPP server over a socketpair (needs lwIP: LWIP_DIR or PICO_SDK_PATH,
 #    skipped otherwise; takes about a minute).
+# 7. sshd_sim:          the real src/sshd.c and src/ssh_util.c (netlink build):
+#    host keys made on first boot, public-key login only, compiled beside
+#    stubs_sshd/.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../src
@@ -44,5 +47,16 @@ if command -v python3 >/dev/null 2>&1; then
 else
 	echo "efuse_budget.py skipped: python3 not found"
 fi
+
+sd=$work/sshd
+mkdir -p "$sd"
+cp -R "$here/stubs_sshd/." "$sd/"
+cp "$src/sshd.c" "$src/ssh_util.c" "$sd/"
+# -Wno-format/-Wno-sign-compare: upstream code written for ARM, where uint32_t
+# is unsigned long
+$CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign-compare \
+	-DNETLINK_PPP=1 -DNO_RSA -DNDEBUG \
+	-I"$sd" -o "$sd/sshd_sim" "$here/sshd_sim.c" "$sd/sshd.c" "$sd/ssh_util.c"
+"$sd/sshd_sim"
 
 "$here/netlink_test/build.sh"

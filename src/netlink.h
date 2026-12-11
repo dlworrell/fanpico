@@ -37,6 +37,12 @@ void netlink_poll(void);
 void netlink_get_status(struct netlink_status *st);
 const char *netlink_state_str(enum netlink_state s);
 
+/* lwIP is not thread-safe. Every lwIP call outside netlink_poll() must be
+ * made between these (recursive; the cyw43_arch_lwip_begin()/end() calls
+ * in Fanpico and its libraries map to them, see netlink_compat/). */
+void netlink_lwip_lock(void);
+void netlink_lwip_unlock(void);
+
 /* Back-off between reconnect attempts: doubles from MIN to MAX. */
 #ifndef NETLINK_RETRY_MIN_MS
 #define NETLINK_RETRY_MIN_MS 1000

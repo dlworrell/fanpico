@@ -106,6 +106,11 @@ void sshserver_init()
 		return;
 	}
 
+#if NETLINK_PPP
+	/* C19: first boot creates the host keys (fingerprints go to the log) */
+	ssh_ensure_host_keys();
+#endif
+
 	/* Load SSH server private keys */
 	i = 0;
 	while ((res = ssh_get_pkey(i++, &buf, &buf_size, &alg_name)) >= 0) {
@@ -133,6 +138,31 @@ void sshserver_init()
 		return;
 	}
 
+#if NETLINK_PPP
+	/* CUBIX K80 (C19) policy: public-key login only, and always required.
+	 * The password user and the ssh_auth setting are ignored. Without at
+	 * least one configured key there is no way in, so do not start. */
+	int nkeys = 0;
+	for (int i = 0; i < SSH_MAX_PUB_KEYS; i++) {
+		const struct ssh_public_key *k = &cfg->ssh_pub_keys[i];
+		if (k->pubkey_size < 1 || strlen(k->username) < 1)
+			continue;
+		ssh_users[nkeys].type = WOLFSSH_USERAUTH_PUBLICKEY;
+		ssh_users[nkeys].username = k->username;
+		ssh_users[nkeys].auth = k->pubkey;
+		ssh_users[nkeys].auth_len = k->pubkey_size;
+		nkeys++;
+	}
+	if (nkeys < 1) {
+		log_msg(LOG_ERR, "SSH server not started: no public keys configured"
+			" (password login is disabled in this build)");
+		free(ssh_users);
+		ssh_users = NULL;
+		return;
+	}
+	log_msg(LOG_NOTICE, "SSH: public-key login only, %d key(s)", nkeys);
+	ssh_srv->auth_enabled = true;
+#else
 	/* Add password authenticated user */
 	ssh_users[0].type = WOLFSSH_USERAUTH_PASSWORD;
 	ssh_users[0].username = cfg->ssh_user;
@@ -147,8 +177,10 @@ void sshserver_init()
 		ssh_users[i].auth_len = k->pubkey_size;
 	}
 
-	/* Configure other SSH server settings */
 	ssh_srv->auth_enabled = cfg->ssh_auth;
+#endif
+
+	/* Configure other SSH server settings */
 	ssh_srv->auth_cb_ctx = (void*)ssh_users;
 	ssh_srv->banner = ssh_banner;
 	ssh_srv->log_cb = log_msg;

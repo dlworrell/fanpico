@@ -24,6 +24,7 @@ is still required.
 | C16 | One 1-Wire bus per card on GP12-GP15: fixed slots, faults stay on their bus, `SYS:ONEWIRE:BUSES?` | `src/onewire_multi.c`, `docs/` |
 | C17 | Rev 6: floating external 12 V supply instead of a USB isolator, input eFuse at about 7 A, eFuse fault budget | `efuse_budget.py`, `bom/`, `docs/` |
 | C18 | PPP link to an external Wi-Fi module on UART0 (GP28/GP29), `SYS:NETLINK?`; heartbeat reservation moves to GP26 | `src/netlink*`, `netlink_test/`, `docs/` |
+| C19 | HTTPS, SSH and MQTT over the link: HTTPS only, SSH keys only with host keys made on first boot, Telnet removed, MQTT publish-only over TLS | `src/network_netlink.c`, `src/sshd.c`, `sshd_sim.c`, `policy_check.sh`, `docs/` |
 
 ## Tests
 
@@ -37,6 +38,11 @@ the `0400Z_K80` pin map, and a four-bus simulation of the real
 against an independent lwIP PPP server over a socketpair: link up, TCP
 echo, link loss, reconnect. It needs lwIP (`LWIP_DIR` or `PICO_SDK_PATH`)
 and is skipped without it; `run_tests.sh` calls it last.
+
+`contrib/cubix/sshd_sim.c` (run by `run_tests.sh`) checks the netlink
+build's SSH rules on the real `src/sshd.c` and `src/ssh_util.c`.
+`contrib/cubix/policy_check.sh <fanpico.elf>` checks a built 0400Z_K80
+image for code that must not be in it (plain HTTP, Telnet, SNMP).
 
 `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
 from datasheet values; it exits non-zero if a check fails.

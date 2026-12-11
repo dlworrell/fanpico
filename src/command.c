@@ -105,7 +105,9 @@ static int cmd_exit(const char *cmd, const char *args, int query, struct prev_cm
 		return 1;
 
 #if WIFI_SUPPORT
+#if !NETLINK_PPP  /* CUBIX K80 (C19): no Telnet in the netlink build */
 	telnetserver_disconnect();
+#endif
 	sshserver_disconnect();
 #endif
 	return 0;
@@ -117,7 +119,9 @@ static int cmd_who(const char *cmd, const char *args, int query, struct prev_cmd
 		return 1;
 
 #if WIFI_SUPPORT
+#if !NETLINK_PPP
 	telnetserver_who();
+#endif
 	sshserver_who();
 #endif
 	return 0;
@@ -2336,6 +2340,7 @@ static int cmd_ssh_acls(const char *cmd, const char *args, int query, struct pre
 		SSH_MAX_ACL_ENTRIES);
 }
 
+#if !NETLINK_PPP  /* CUBIX K80 (C19): Telnet is removed from the netlink build */
 static int cmd_telnet_auth(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
 {
 	return bool_setting(cmd, args, query, prev_cmd,
@@ -2389,6 +2394,7 @@ static int cmd_telnet_acls(const char *cmd, const char *args, int query, struct 
 	return acl_list_change(cmd, args, query, prev_cmd, "Telnet Server ACLs",
 			conf->telnet_acls, TELNET_MAX_ACL_ENTRIES);
 }
+#endif /* !NETLINK_PPP */
 
 static int cmd_snmp_agent(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
 {
@@ -3001,6 +3007,7 @@ const struct cmd_t ssh_commands[] = {
 	{ 0, 0, 0, 0 }
 };
 
+#if !NETLINK_PPP
 const struct cmd_t telnet_commands[] = {
 	{ "ACLs",      3, NULL,              cmd_telnet_acls },
 	{ "AUTH",      4, NULL,              cmd_telnet_auth },
@@ -3011,6 +3018,7 @@ const struct cmd_t telnet_commands[] = {
 	{ "USER",      4, NULL,              cmd_telnet_user },
 	{ 0, 0, 0, 0 }
 };
+#endif
 
 const struct cmd_t tls_commands[] = {
 #if TLS_SUPPORT
@@ -3164,7 +3172,9 @@ const struct cmd_t system_commands[] = {
 	{ "HTTP",      4, http_commands,     NULL },
 	{ "MQTT",      4, mqtt_commands,     NULL },
 	{ "SNMP",      4, snmp_commands,     NULL },
+#if !NETLINK_PPP
 	{ "TELNET",    6, telnet_commands,   NULL },
+#endif
 	{ "SSH",       3, ssh_commands,      NULL },
 	{ "TLS",       3, tls_commands,      NULL },
 #endif

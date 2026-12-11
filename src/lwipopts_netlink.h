@@ -7,8 +7,11 @@
 
    Deliberately small: IPv4 only, no Ethernet/ARP/DHCP (PPP's IPCP assigns
    the address), no PPP authentication (the link is a wire inside the
-   enclosure). C19 adds the HTTPS/SSH/MQTT options when those services move
-   onto this link.
+   enclosure).
+
+   NETLINK_SERVICES (set by CMakeLists.txt for the firmware, not by the host
+   test) adds what Fanpico's services need over this link (C19): HTTPS
+   with TLS, MQTT and SNTP. Plain HTTP, Telnet and SNMP are not built.
 */
 
 #ifndef LWIPOPTS_NETLINK_H
@@ -21,12 +24,16 @@
 
 #define MEM_LIBC_MALLOC             0
 #define MEM_ALIGNMENT               4
+#if NETLINK_SERVICES
+#define MEM_SIZE                    32768
+#else
 #define MEM_SIZE                    16384
+#endif
 #define MEMP_NUM_TCP_PCB            8
 #define MEMP_NUM_TCP_PCB_LISTEN     4
 #define MEMP_NUM_TCP_SEG            32
 #define MEMP_NUM_UDP_PCB            4
-#define MEMP_NUM_SYS_TIMEOUT        (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 4)
+#define MEMP_NUM_SYS_TIMEOUT        (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 8)
 #define PBUF_POOL_SIZE              16
 
 #define LWIP_IPV4                   1
@@ -84,5 +91,50 @@
  * Worst-case detection: 3 x NETLINK_LCP_ECHO_S + 4 s, about 20 s. */
 #define FSM_DEFTIMEOUT              2
 #define FSM_DEFMAXTERMREQS          2
+
+#if NETLINK_SERVICES
+/* C19: Fanpico's services over the link. Values follow lwipopts.h (the
+ * Pico W build) except where noted. */
+#include <stdint.h>
+#include "fanpico-compile.h"
+#if !TLS_SUPPORT
+#error "NETLINK_PPP builds serve HTTPS only and need TLS_SUPPORT=1"
+#endif
+
+extern uint16_t fanpico_http_server_port;
+extern uint16_t fanpico_https_server_port;
+
+#define LWIP_ALTCP                        1
+#define LWIP_ALTCP_TLS                    1
+#define LWIP_ALTCP_TLS_MBEDTLS            1
+
+#define HTTPD_ENABLE_HTTPS                1
+#define HTTPD_FSDATA_FILE                 "fanpico_fsdata.c"
+#define HTTPD_SERVER_PORT                 fanpico_http_server_port
+#define HTTPD_SERVER_PORT_HTTPS           fanpico_https_server_port
+/* Off, unlike the Pico W build: httpd's pools are set up by httpd_init(),
+ * the plain-HTTP start-up, which this build never calls. */
+#define HTTPD_USE_MEM_POOL                0
+#define LWIP_HTTPD_FILE_STATE             1
+#define LWIP_HTTPD_SSI                    1
+#define LWIP_HTTPD_SSI_RAW                1
+#define LWIP_HTTPD_SSI_MULTIPART          1
+#define LWIP_HTTPD_SSI_INCLUDE_TAG        0
+#define LWIP_HTTPD_SSI_EXTENSIONS         ".shtml", ".xml", ".json", ".csv"
+
+/* SNMP is not built, but the configuration layout keeps its field size */
+#define SNMP_MAX_COMMUNITY_STR_LEN        32
+
+#define MQTT_OUTPUT_RINGBUF_SIZE          4096
+#define MQTT_REQ_MAX_IN_FLIGHT            32
+
+/* No DHCP on PPP: NTP servers come from the configuration only */
+#define SNTP_GET_SERVERS_FROM_DHCP        0
+#define SNTP_STARTUP_DELAY                1
+#define SNTP_STARTUP_DELAY_FUNC           (5000 + LWIP_RAND() % 4000)
+#define SNTP_MAX_SERVERS                  2
+void pico_set_system_time(long int sec);
+#define SNTP_SET_SYSTEM_TIME(sec)         pico_set_system_time(sec)
+#endif /* NETLINK_SERVICES */
 
 #endif /* LWIPOPTS_NETLINK_H */

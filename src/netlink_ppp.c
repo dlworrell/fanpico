@@ -112,10 +112,12 @@ void netlink_init(void)
 	status.retry_ms = NETLINK_RETRY_MIN_MS;
 
 	netlink_port_init();
+	netlink_lwip_lock();
 	lwip_init();
 
 	ppp = pppos_create(&ppp_netif, output_cb, status_cb, NULL);
 	if (!ppp) {
+		netlink_lwip_unlock();
 		NL_LOG("pppos_create failed");
 		return;
 	}
@@ -125,6 +127,7 @@ void netlink_init(void)
 	ppp_set_default(ppp);
 	ppp_set_usepeerdns(ppp, 1);
 	dial();
+	netlink_lwip_unlock();
 }
 
 void netlink_poll(void)
@@ -135,6 +138,7 @@ void netlink_poll(void)
 	if (!ppp)
 		return;
 
+	netlink_lwip_lock();
 	while ((n = netlink_port_read(buf, sizeof(buf))) > 0)
 		pppos_input(ppp, buf, n);
 
@@ -142,6 +146,7 @@ void netlink_poll(void)
 
 	if (status.state == NETLINK_WAIT && (int32_t)(sys_now() - retry_at_ms) >= 0)
 		dial();
+	netlink_lwip_unlock();
 }
 
 void netlink_get_status(struct netlink_status *st)

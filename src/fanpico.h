@@ -26,7 +26,9 @@
 #include "log.h"
 #include <time.h>
 #include "pico/mutex.h"
-#ifdef LIB_PICO_CYW43_ARCH
+#if defined(LIB_PICO_CYW43_ARCH) || NETLINK_PPP
+/* NETLINK_PPP (CUBIX 0400Z_K80): network services over the PPP link to an
+ * external Wi-Fi module; see network_netlink.c */
 #define WIFI_SUPPORT 1
 #include "lwip/ip_addr.h"
 #include "lwip/apps/sntp.h"
@@ -538,6 +540,9 @@ void sshserver_who();
 /* ssh_util.c */
 void ssh_list_pkeys();
 int ssh_create_pkey(const char* args);
+#if NETLINK_PPP
+int ssh_ensure_host_keys(void);
+#endif
 int ssh_delete_pkey(const char* args);
 int ssh_get_pkey(int index, char** buf_ptr, uint32_t* buf_size_ptr, const char** name_ptr);
 #if WIFI_SUPPORT

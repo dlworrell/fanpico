@@ -47,6 +47,10 @@ u32_t sys_now(void)
 
 u32_t sys_jiffies(void) { return sys_now(); }
 
+/* single-threaded test: the lwIP lock is a no-op */
+void netlink_lwip_lock(void) {}
+void netlink_lwip_unlock(void) {}
+
 void netlink_port_init(void) {}
 int netlink_port_read(uint8_t *buf, int len)
 {

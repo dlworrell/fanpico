@@ -250,11 +250,26 @@ endif()
 
 if (FANPICO_BOARD STREQUAL "0400Z_K80")
   # CUBIX K80 (C18): PPP-over-UART link to an external Wi-Fi module
+  # (C19): HTTPS, SSH and MQTT over it; plain HTTP, Telnet, SNMP not built
   message("Enabling PPP link to the Wi-Fi module...")
-  target_compile_definitions(fanpico PRIVATE NETLINK_PPP=1)
+  target_compile_definitions(fanpico PRIVATE NETLINK_PPP=1 NETLINK_SERVICES=1)
+  # stand-in pico/cyw43_arch.h: maps the radio's lwIP lock to netlink's
+  target_include_directories(fanpico BEFORE PRIVATE src/netlink_compat)
+  # only the password-hash helpers from pico-telnetd (the commands and
+  # pico-sshd use them), not its Telnet server
+  target_include_directories(fanpico PRIVATE libs/pico-telnetd/include)
   target_sources(fanpico PRIVATE
     src/netlink_ppp.c
     src/netlink_rp2.c
+    src/network_netlink.c
+    src/syslog.c
+    src/httpd.c
+    src/mqtt.c
+    src/sshd.c
+    src/ssh_util.c
+    src/util_net.c
+    libs/pico-telnetd/src/utils.c
+    libs/pico-telnetd/src/sha512crypt.c
     )
   target_link_libraries(fanpico PRIVATE
     pico_lwip_core
@@ -262,7 +277,20 @@ if (FANPICO_BOARD STREQUAL "0400Z_K80")
     pico_lwip_netif
     pico_lwip_ppp
     pico_lwip_arch
+    pico_lwip_sntp
+    pico_lwip_http
+    pico_lwip_mqtt
+    pico_lwip_mbedtls
+    pico_mbedtls
+    pico-sshd-lib
+    wolfssl
+    wolfssh
     hardware_uart
+    )
+  set_source_files_properties(
+    ${PICO_LWIP_PATH}/src/apps/altcp_tls/altcp_tls_mbedtls.c
+    PROPERTIES
+    COMPILE_OPTIONS "-Wno-unused-result"
     )
 endif()
 

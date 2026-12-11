@@ -19,6 +19,8 @@
    along with FanPico. If not, see <https://www.gnu.org/licenses/>.
 */
 
+#if !NETLINK_PPP  /* NETLINK_PPP builds use network_netlink.c */
+
 #include <stdio.h>
 #include <time.h>
 #include <assert.h>
@@ -662,3 +664,4 @@ const char *network_ip()
 #endif
 }
 
+#endif /* !NETLINK_PPP */
