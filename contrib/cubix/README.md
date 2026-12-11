@@ -22,6 +22,7 @@ is still required.
 | C14 | `0400Z_K80` profile for the RP2350-Zero | `src/boards/0400Z_K80.*` |
 | C15 | Rev 5 parts list and the probe plan (one 1-Wire bus per card) | `bom/`, `docs/` |
 | C16 | One 1-Wire bus per card on GP12-GP15: fixed slots, faults stay on their bus, `SYS:ONEWIRE:BUSES?` | `src/onewire_multi.c`, `docs/` |
+| C17 | Rev 6: floating external 12 V supply instead of a USB isolator, input eFuse at about 7 A, eFuse fault budget | `efuse_budget.py`, `bom/`, `docs/` |
 
 ## Tests
 
@@ -30,3 +31,6 @@ the fault-ladder decoder (192 resistor and ADC corner checks), a
 debounce/latch simulation of the real `src/fault_ladder.c`, a check of
 the `0400Z_K80` pin map, and a four-bus simulation of the real
 `src/onewire_multi.c`.
+
+`contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
+from datasheet values; it exits non-zero if a check fails.

@@ -8,6 +8,7 @@
 # 3. pinmap_check:      the 0400Z_K80 pin map against RP2350-Zero and firmware rules.
 # 4. onewire_sim:       the real src/onewire_multi.c (one bus per card) on
 #    four simulated buses, compiled beside stubs_onewire/.
+# 5. efuse_budget.py:   eFuse fault budget (skipped if python3 is missing).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../src
@@ -34,3 +35,9 @@ cp "$src/onewire_multi.c" "$ow/onewire_multi.c"
 $CC -std=gnu11 -Wall -Wextra -Werror -I"$ow" -o "$ow/onewire_sim" \
 	"$here/onewire_sim.c" "$ow/onewire_multi.c"
 "$ow/onewire_sim" "$@"
+
+if command -v python3 >/dev/null 2>&1; then
+	python3 "$here/efuse_budget.py"
+else
+	echo "efuse_budget.py skipped: python3 not found"
+fi
