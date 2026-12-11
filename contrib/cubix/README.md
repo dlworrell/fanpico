@@ -1,0 +1,30 @@
+# CUBIX four-K80 cooling controller (drafts)
+
+Work in progress for a Fanpico-based fan controller cooling four passive
+Tesla K80 cards in a Cubix Xpander. **Nothing here has been flashed or
+built into hardware.** The design is on hold for the release gates in the
+project's electrical fault review; an independent power cutoff (SAFE-01)
+is still required.
+
+## Board profiles
+
+| Profile | Board | Build |
+|---|---|---|
+| `0400Z_K80` (current) | 4-fan carrier on a Waveshare RP2350-Zero, header pins only | `-DPICO_BOARD=waveshare_rp2350_zero -DFANPICO_BOARD=0400Z_K80` |
+| `0804D_K80` (earlier) | 0804D layout on a Pico 2 | `-DPICO_BOARD=pico2 -DFANPICO_BOARD=0804D_K80` |
+
+## Iterations in this branch
+
+| Step | What | Where |
+|---|---|---|
+| C03 | `0804D_K80` profile: LCD and 1-Wire probes together; stale probes report the default temperature | `src/boards/0804D_K80.*`, `src/sensors.c` |
+| C13 | eFuse fault ladder on GP27: debounced, latched, `SYS:FAULTS?` / `SYS:FAULTS:CLEAR` | `src/fault_ladder*`, `src/command.c` |
+| C14 | `0400Z_K80` profile for the RP2350-Zero | `src/boards/0400Z_K80.*` |
+| C15 | Rev 5 parts list and the probe plan (one 1-Wire bus per card) | `bom/`, `docs/` |
+
+## Tests
+
+`contrib/cubix/run_tests.sh` runs the host tests with only a C compiler:
+the fault-ladder decoder (192 resistor and ADC corner checks), a
+debounce/latch simulation of the real `src/fault_ladder.c`, and a check of
+the `0400Z_K80` pin map.
