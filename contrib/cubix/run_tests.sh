@@ -27,6 +27,13 @@
 #    flash and served after a reboot, and an expired certificate is renewed
 #    with a token when step-ca allows it (needs step and step-ca, skipped
 #    otherwise).
+# 11. wifi_module core:  the Wi-Fi module's allow-list, forwards and console
+#    parser (C21).
+# 12. wifi_module NAT:   the module's real network code on esp-lwip, between
+#    the RP2350's real PPP client and a LAN host: forwards only from the
+#    allow-list with the client's address kept, NAT out, no direct route
+#    to the RP2350, recovery after restarts (needs IDF_PATH for esp-lwip,
+#    skipped otherwise).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../src
@@ -78,3 +85,7 @@ $CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign
 "$here/mqtt_tls_test/run.sh"
 
 "$here/renew_test/run.sh"
+
+"$here/wifi_module/test/run_core.sh"
+
+"$here/wifi_module/test/nat/run.sh"

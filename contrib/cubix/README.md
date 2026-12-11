@@ -30,6 +30,7 @@ is still required.
 | C23 | HTTPS certificate renewal from step-ca, renew-only: mutual-TLS renewal at half-life with back-off, new certificate for new handshakes without restarting HTTPS, RAM only; `SYS:TLS:RENEW:*` | `src/tls_renew.c`, `renew_test/`, `docs/` |
 | C24 | Renewal survives reboots and outages: each renewed certificate saved to flash; an expired one renewed with a token signed by the same key (step-ca `allowRenewalAfterExpiry`) | `src/tls_renew.c`, `renew_test/`, `docs/` |
 | C25 | Grounding and power domains: one ground reference (USB, or floating with Wi-Fi), no bond to the Cubix; CUBIX fan-port findings; meter checks; SAFE-01 isolation requirement | `docs/` |
+| C21 | Wi-Fi module firmware (ESP32-C3, ESP-IDF v5.4): PPP server to the RP2350, outbound NAT, HTTPS/SSH forwards only from the allow-list with the client address kept, no direct route to 10.42.0.x; USB console | `wifi_module/`, `docs/` |
 
 `contrib/cubix/upstream/` holds a patch for upstream fanpico, prepared
 from C22: MQTT broker verification with an optional `SYS:MQTT:CA`. It

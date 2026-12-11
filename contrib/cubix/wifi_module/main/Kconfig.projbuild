@@ -1,0 +1,19 @@
+menu "CUBIX K80 Wi-Fi module"
+
+    config CUBIX_LINK_TX_GPIO
+        int "UART1 TX to the RP2350's RX (GP29)"
+        default 21
+        help
+            GPIO21 is D6 on a Seeed XIAO ESP32C3.
+
+    config CUBIX_LINK_RX_GPIO
+        int "UART1 RX from the RP2350's TX (GP28)"
+        default 20
+        help
+            GPIO20 is D7 on a Seeed XIAO ESP32C3.
+
+    config CUBIX_LINK_BAUD
+        int "Link baud rate (must match the RP2350, C18)"
+        default 460800
+
+endmenu
