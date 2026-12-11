@@ -2146,7 +2146,14 @@ static int cmd_tls_cert(const char *cmd, const char *args, int query, struct pre
 	else {
 		printf("Paste certificate in PEM format:\n");
 
-		if (read_pem_file(buf, buf_len, 5000, false) != 1) {
+		int pem_ok = (read_pem_file(buf, buf_len, 5000, false) == 1);
+#if NETLINK_PPP
+		/* C23: also keep the intermediate certificates pasted after it (as
+		 * in a step-ca bundle), so the full chain is served from boot */
+		while (pem_ok && read_pem_file(buf, buf_len, 1000, true) == 1)
+			;
+#endif
+		if (!pem_ok) {
 			printf("Invalid private key!\n");
 			res = 2;
 		} else {
@@ -2236,6 +2243,87 @@ static int cmd_tls_status(const char *cmd, const char *args, int query, struct p
 	if (!query)
 		return 1;
 	return (tls_print_status() ? 2 : 0);
+}
+
+/* C23: certificate renewal from step-ca */
+
+/* SYStem:TLS:RENEW:CA  ->  paste step-ca's root certificate (PEM);
+ * ? shows it; DELETE removes it. Used after a reboot. */
+static int cmd_tls_renew_ca(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	uint32_t buf_len = 8192, file_size;
+	char *buf;
+	int res = 0;
+
+	if (query) {
+		if (flash_read_file(&buf, &file_size, TLS_RENEW_ROOT_FILE) == 0 && buf) {
+			tls_check_ca_pem(buf);
+			printf("%s\n", buf);
+			free(buf);
+			return 0;
+		}
+		printf("No step-ca root certificate.\n");
+		return 2;
+	}
+	if (!strncasecmp(args, "DELETE", 7)) {
+		res = flash_delete_file(TLS_RENEW_ROOT_FILE);
+		if (res == -2) {
+			printf("No step-ca root certificate.\n");
+			return 0;
+		}
+		printf(res ? "Failed to delete: %d\n" : "step-ca root certificate deleted.\n", res);
+		return res ? 2 : 0;
+	}
+	if ((buf = malloc(buf_len)) == NULL)
+		return 2;
+	buf[0] = 0;
+#if WATCHDOG_ENABLED
+	watchdog_disable();
+#endif
+	printf("Paste step-ca's root certificate in PEM format:\n");
+	if (read_pem_file(buf, buf_len, 5000, false) != 1 || tls_check_ca_pem(buf) != 0) {
+		printf("Invalid certificate, not saved.\n");
+		res = 2;
+	} else if (flash_write_file(buf, strlen(buf) + 1, TLS_RENEW_ROOT_FILE)) {
+		printf("Failed to save the certificate.\n");
+		res = 2;
+	} else {
+		printf("step-ca root certificate saved; it is used after a reboot.\n");
+	}
+#if WATCHDOG_ENABLED
+	watchdog_enable(WATCHDOG_REBOOT_DELAY, 1);
+#endif
+	free(buf);
+	return res;
+}
+
+/* SYStem:TLS:RENEW:SERVer host[:port]  (empty: renewal off; after a reboot) */
+static int cmd_tls_renew_server(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (query)
+		return tls_renew_print_server() ? 2 : 0;
+	if (tls_renew_set_server(args)) {
+		printf("Invalid server (expected host[:port]).\n");
+		return 2;
+	}
+	return 0;
+}
+
+/* SYStem:TLS:RENEW:STATus?  ->  serial, lifetime, next renewal, errors */
+static int cmd_tls_renew_status(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (!query)
+		return 1;
+	return tls_renew_print_status() ? 2 : 0;
+}
+
+/* SYStem:TLS:RENEW:NOW  ->  renew as soon as possible */
+static int cmd_tls_renew_now(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (query)
+		return 1;
+	tls_renew_now();
+	return 0;
 }
 #endif
 #endif /* TLS_SUPPORT */
@@ -3093,6 +3181,16 @@ const struct cmd_t telnet_commands[] = {
 };
 #endif
 
+#if TLS_SUPPORT && NETLINK_PPP
+const struct cmd_t tls_renew_commands[] = {
+	{ "CA",        2, NULL,              cmd_tls_renew_ca },
+	{ "NOW",       3, NULL,              cmd_tls_renew_now },
+	{ "SERVer",    4, NULL,              cmd_tls_renew_server },
+	{ "STATus",    4, NULL,              cmd_tls_renew_status },
+	{ 0, 0, 0, 0 }
+};
+#endif
+
 const struct cmd_t tls_commands[] = {
 #if TLS_SUPPORT
 	{ "CERT",      4, NULL,              cmd_tls_cert },
@@ -3101,6 +3199,7 @@ const struct cmd_t tls_commands[] = {
 #endif
 	{ "PKEY",      4, NULL,              cmd_tls_pkey },
 #if NETLINK_PPP
+	{ "RENEW",     5, tls_renew_commands, NULL },
 	{ "STATus",    4, NULL,              cmd_tls_status },
 #endif
 #endif

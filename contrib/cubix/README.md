@@ -27,6 +27,7 @@ is still required.
 | C19 | HTTPS, SSH and MQTT over the link: HTTPS only, SSH keys only with host keys made on first boot, Telnet removed, MQTT publish-only over TLS | `src/network_netlink.c`, `src/sshd.c`, `sshd_sim.c`, `policy_check.sh`, `docs/` |
 | C20 | HTTPS certificate: self-signed on first boot; `SYS:TLS:CSR?` for a provider's certificate; `SYS:TLS:STATUS?` | `src/tls_cert.c`, `tls_test/`, `docs/` |
 | C22 | MQTT broker verification: CA required (`SYS:MQTT:CA`), name checked, no plain-TCP fallback; TLS client checking made mandatory; connection slots sized for TLS | `src/mqtt.c`, `mqtt_tls_test/`, `docs/` |
+| C23 | HTTPS certificate renewal from step-ca, renew-only: mutual-TLS renewal at half-life with back-off, new certificate for new handshakes without restarting HTTPS, RAM only; `SYS:TLS:RENEW:*` | `src/tls_renew.c`, `renew_test/`, `docs/` |
 
 `contrib/cubix/upstream/` holds a patch for upstream fanpico, prepared
 from C22: MQTT broker verification with an optional `SYS:MQTT:CA`. It
@@ -57,6 +58,11 @@ with OpenSSL. It needs `PICO_SDK_PATH` and `openssl`.
 `contrib/cubix/mqtt_tls_test/run.sh` (run by `run_tests.sh`) connects the
 real lwIP MQTT client over the real PPP link to four test brokers: only the
 one with the trusted CA and the right name may connect.
+
+`contrib/cubix/renew_test/run.sh` (run by `run_tests.sh`) renews the
+HTTPS certificate from a real step-ca over the PPP link and checks that
+new connections get each new certificate while an open session keeps
+working. It needs the `step` and `step-ca` binaries (`STEP_BIN_DIR`).
 
 `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
 from datasheet values; it exits non-zero if a check fails.

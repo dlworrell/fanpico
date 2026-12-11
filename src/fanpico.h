@@ -593,6 +593,18 @@ int tls_check_pair(void);
 int tls_print_csr(void);
 int tls_print_status(void);
 int tls_check_ca_pem(const char *pem);
+/* tls_renew.c (CUBIX K80, C23) */
+#define TLS_RENEW_ROOT_FILE "stepca-root.pem"
+struct altcp_tls_config *tls_renew_server_config(void);
+void tls_renew_init(void);
+void tls_renew_poll(void);
+void tls_renew_now(void);
+void tls_renew_get(unsigned *renewals, unsigned *failures, const char **serial);
+int tls_renew_install_chain(const char *pem);
+int tls_renew_handle_response(const char *resp, size_t len);
+int tls_renew_print_status(void);
+int tls_renew_set_server(const char *arg);
+int tls_renew_print_server(void);
 #endif
 #endif
 

@@ -263,6 +263,7 @@ if (FANPICO_BOARD STREQUAL "0400Z_K80")
     src/netlink_rp2.c
     src/network_netlink.c
     src/tls_cert.c
+    src/tls_renew.c
     src/syslog.c
     src/httpd.c
     src/mqtt.c

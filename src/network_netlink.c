@@ -88,7 +88,10 @@ static void start_https(void)
 			" private key (see SYS:TLS:STATUS?)");
 		return;
 	}
-	if (!(tls_config = tls_server_config())) {
+	/* C23: renewal from step-ca, if set up; the config hands the newest
+	 * certificate to each new handshake */
+	tls_renew_init();
+	if (!(tls_config = tls_renew_server_config())) {
 		log_msg(LOG_ERR, "HTTPS not started: TLS setup failed");
 		return;
 	}
@@ -187,6 +190,7 @@ void network_poll()
 		return;
 
 	netlink_poll();
+	tls_renew_poll();
 	netlink_get_status(&st);
 	update_net_state(&st);
 	if (st.ups != last_ups) {
