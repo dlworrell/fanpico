@@ -34,6 +34,9 @@
 #    allow-list with the client's address kept, NAT out, no direct route
 #    to the RP2350, recovery after restarts (needs IDF_PATH for esp-lwip,
 #    skipped otherwise).
+# 13. pwm_boot_test:    C06: the real src/pwm.c on a model of the RP2350's
+#    GPIO and PWM hardware: in the K80 profiles no fan output drops below
+#    100% from reset to the first update_outputs().
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../src
@@ -89,3 +92,5 @@ $CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign
 "$here/wifi_module/test/run_core.sh"
 
 "$here/wifi_module/test/nat/run.sh"
+
+"$here/pwm_boot_test.sh"

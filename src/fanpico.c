@@ -284,12 +284,16 @@ static void setup()
 	}
 
 	/* Configure PWM pins... */
+#if CUBIX_K80_PROFILE
+	boot_pwm_outputs();   /* C06: fans stay at 100% until configured */
+#else
 	setup_pwm_outputs();
 	setup_pwm_inputs();
 
 	for (i = 0; i < FAN_COUNT; i++) {
 		set_pwm_duty_cycle(i, 0);
 	}
+#endif
 
 	/* Configure Tacho pins... */
 	setup_tacho_outputs();
@@ -315,8 +319,14 @@ static void clear_state(struct fanpico_state *s)
 		s->mbfan_freq_prev[i] = 0.0;
 	}
 	for (i = 0; i < FAN_MAX_COUNT; i++) {
+#if CUBIX_K80_PROFILE
+		/* C06: what the outputs carry until the first update_outputs() */
+		s->fan_duty[i] = FAN_BOOT_DUTY;
+		s->fan_duty_prev[i] = FAN_BOOT_DUTY;
+#else
 		s->fan_duty[i] = 0.0;
 		s->fan_duty_prev[i] = 0.0;
+#endif
 		s->fan_freq[i] = 0.0;
 		s->fan_freq_prev[i] = 0.0;
 	}

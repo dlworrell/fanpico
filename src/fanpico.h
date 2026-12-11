@@ -620,6 +620,11 @@ float get_pwm_duty_cycle(uint fan);
 void get_pwm_duty_cycles(const struct fanpico_config *config);
 double pwm_map(const struct pwm_map *map, double val);
 double calculate_pwm_duty(struct fanpico_state *state, const struct fanpico_config *config, int i);
+#if CUBIX_K80_PROFILE
+/* C06: fan duty from power-on until the first update_outputs() */
+#define FAN_BOOT_DUTY 100.0f
+void boot_pwm_outputs();
+#endif
 
 /* filters.c */
 int str2filter(const char *s);
