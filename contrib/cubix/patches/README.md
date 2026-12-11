@@ -13,3 +13,4 @@ named below; the result matches the branch commit exactly.
 | `C23-certificate-renewal.patch` | `69e9c0f` (upstream patch package) | `43bbc31` (C23) |
 | `C24-renewal-reboots-expiry.patch` | `02a51ea` (C23 patch file) | `1641f48` (C24) |
 | `C21-wifi-module-firmware.patch` | `5becfb8` (C25) | `7fd1239` (C21) |
+| `C06-full-speed-from-power-on.patch` | `1bea6e0` (C21 patch file) | `cfa3cd8` (C06) |
