@@ -1,0 +1,329 @@
+From f0a30bf2018a718fe8bdda67db9e2bf3d5a68e94 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 15:04:41 +0000
+Subject: [PATCH] MQTT: verify the broker when a CA certificate is configured
+
+With SYS:MQTT:TLS ON, the MQTT client created its TLS configuration
+without a CA and without a server name, and lwIP's default auth mode
+(MBEDTLS_SSL_VERIFY_OPTIONAL) lets a failed certificate check through.
+Anyone able to answer on the broker's address (DNS spoofing, ARP, a
+rogue access point) therefore received the MQTT username and password.
+If TLS setup failed, the client also connected without TLS, sending
+the credentials in the clear.
+
+- New command SYS:MQTT:CA (paste PEM, query, DELETE) stores the
+  broker's CA certificate; it is parse-checked before saving.
+- With a CA present, the broker's certificate must chain to it and
+  match the SYS:MQTT:SERVER name: ALTCP_MBEDTLS_AUTHMODE now requires
+  verification for TLS clients given a CA (it is expanded inside
+  altcp_tls_create_config(), which has is_server and have_ca), and the
+  TLS host name is set right after mqtt_client_connect(), while the
+  lwIP lock is still held, i.e. before the handshake starts.
+- Without a CA the behaviour is unchanged, but a warning is logged.
+  The HTTPS server's auth mode is unchanged.
+- If the TLS configuration cannot be created, do not connect (retry
+  later) instead of falling back to plain TCP.
+
+Tested on the host with the lwIP MQTT client, the SDK's altcp_tls and
+mbedTLS 3.6 against four test brokers: with the CA only the broker
+signed by it and matching the name connects; brokers signed by another
+CA, with the wrong name, or self-signed are refused and never receive
+the CONNECT. Without the CA all four still connect, as before. Not
+tested against a real broker or on hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J5U3mq5doTkYEitckSgG6K
+---
+ commands.md    | 34 ++++++++++++++++++++++++
+ src/command.c  | 70 +++++++++++++++++++++++++++++++++++++++++++++++++
+ src/fanpico.h  |  2 ++
+ src/lwipopts.h |  7 +++++
+ src/mqtt.c     | 71 +++++++++++++++++++++++++++++++++++++++++++++++---
+ 5 files changed, 181 insertions(+), 3 deletions(-)
+
+diff --git a/commands.md b/commands.md
+index 16c32ae..9c5a8cf 100644
+--- a/commands.md
++++ b/commands.md
+@@ -163,6 +163,8 @@ Fanpico supports following commands:
+ * [SYStem:MQTT:SCPI?](#systemmqttscpi-1)
+ * [SYStem:MQTT:TLS](#systemmqtttls)
+ * [SYStem:MQTT:TLS?](#systemmqtttls-1)
++* [SYStem:MQTT:CA](#systemmqttca)
++* [SYStem:MQTT:CA?](#systemmqttca-1)
+ * [SYStem:MQTT:HA:DISCovery](#systemmqtthadiscovery)
+ * [SYStem:MQTT:HA:DISCcovery?](#systemmqtthadiscovery-1)
+ * [SYStem:MQTT:INTerval:STATUS](#systemmqttintervalstatus)
+@@ -2566,6 +2568,38 @@ ON
+ ```
+ 
+ 
++#### SYStem:MQTT:CA
++Upload the CA certificate used to verify the MQTT server when TLS is
++enabled. When a CA certificate is present, FanPico connects only if the
++server's certificate is signed by this CA and matches the name set with
++SYStem:MQTT:SERVer. Without a CA certificate, the server is not verified
++(a warning is logged): TLS then protects against passive eavesdropping
++only, and anyone able to impersonate the server would receive the MQTT
++credentials.
++
++Certificate is read in PEM format. To remove the certificate, use
++DELETE as the argument. Changes take effect after a reboot.
++
++Example:
++```
++SYS:MQTT:CA
++```
++
++To delete the certificate:
++```
++SYS:MQTT:CA DELETE
++```
++
++
++#### SYStem:MQTT:CA?
++Display the MQTT server CA certificate (if any).
++
++Example:
++```
++SYS:MQTT:CA?
++```
++
++
+ #### SYStem:MQTT:HA:DISCovery
+ Configure Home Assistant MQTT Discovery prefix. This must be set to enable
+ Home Assistant support/integration in FanPico.
+diff --git a/src/command.c b/src/command.c
+index ebd3689..5a13e97 100644
+--- a/src/command.c
++++ b/src/command.c
+@@ -2159,6 +2159,75 @@ static int cmd_tls_cert(const char *cmd, const char *args, int query, struct pre
+ 	free(buf);
+ 	return res;
+ }
++
++static int cmd_mqtt_ca(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
++{
++	char *buf;
++	uint32_t buf_len = 8192;
++	uint32_t file_size;
++	int res = 0;
++
++	if (query) {
++		res = flash_read_file(&buf, &file_size, MQTT_CA_FILE);
++		if (res == 0 && buf != NULL) {
++			mqtt_check_ca_pem(buf);
++			printf("%s\n", buf);
++			free(buf);
++			return 0;
++		} else {
++			printf("No MQTT CA certificate present.\n");
++		}
++		return 2;
++	}
++
++	if ((buf = malloc(buf_len)) == NULL) {
++		log_msg(LOG_ERR,"cmd_mqtt_ca(): not enough memory");
++		return 2;
++	}
++	buf[0] = 0;
++
++#if WATCHDOG_ENABLED
++	watchdog_disable();
++#endif
++	if (!strncasecmp(args, "DELETE", 7)) {
++		res = flash_delete_file(MQTT_CA_FILE);
++		if (res == -2) {
++			printf("No MQTT CA certificate present.\n");
++			res = 0;
++		}
++		else if (res) {
++			printf("Failed to delete MQTT CA certificate: %d\n", res);
++			res = 2;
++		} else {
++			printf("MQTT CA certificate successfully deleted.\n");
++		}
++	}
++	else {
++		printf("Paste MQTT server CA certificate in PEM format:\n");
++
++		if (read_pem_file(buf, buf_len, 5000, false) != 1
++			|| mqtt_check_ca_pem(buf) != 0) {
++			printf("Invalid certificate!\n");
++			res = 2;
++		} else {
++			res = flash_write_file(buf, strlen(buf) + 1, MQTT_CA_FILE);
++			if (res) {
++				printf("Failed to save MQTT CA certificate.\n");
++				res = 2;
++			} else {
++				printf("MQTT CA certificate successfully saved. (length=%u)\n",
++					strlen(buf));
++				res = 0;
++			}
++		}
++	}
++#if WATCHDOG_ENABLED
++	watchdog_enable(WATCHDOG_REBOOT_DELAY, 1);
++#endif
++
++	free(buf);
++	return res;
++}
+ #endif /* TLS_SUPPORT */
+ 
+ static int cmd_ssh_auth(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+@@ -2944,6 +3013,7 @@ const struct cmd_t mqtt_commands[] = {
+ 	{ "PASSword",  4, NULL,              cmd_mqtt_pass },
+ 	{ "SCPI",      4, NULL,              cmd_mqtt_allow_scpi },
+ #if TLS_SUPPORT
++	{ "CA",        2, NULL,              cmd_mqtt_ca },
+ 	{ "TLS",       3, NULL,              cmd_mqtt_tls },
+ #endif
+ 	{ "HA",        2, mqtt_ha_commands, NULL },
+diff --git a/src/fanpico.h b/src/fanpico.h
+index e687f9e..bf6e5e4 100644
+--- a/src/fanpico.h
++++ b/src/fanpico.h
+@@ -508,6 +508,8 @@ void fanpico_mqtt_publish_vsensor();
+ void fanpico_mqtt_publish_rpm();
+ void fanpico_mqtt_publish_duty();
+ void fanpico_mqtt_scpi_command();
++#define MQTT_CA_FILE "mqtt-ca.pem"
++int mqtt_check_ca_pem(const char *pem);
+ 
+ /* telnetd.c */
+ void telnetserver_init();
+diff --git a/src/lwipopts.h b/src/lwipopts.h
+index b2edee7..25e676d 100644
+--- a/src/lwipopts.h
++++ b/src/lwipopts.h
+@@ -102,6 +102,13 @@ void pico_set_system_time(long int sec);
+ #define LWIP_ALTCP                      1
+ #define LWIP_ALTCP_TLS                  1
+ #define LWIP_ALTCP_TLS_MBEDTLS          1
++/* Certificate checking. lwIP's default (MBEDTLS_SSL_VERIFY_OPTIONAL) lets a
++ * TLS client connect even when the server's certificate fails to verify.
++ * This macro is expanded inside altcp_tls_create_config(int is_server, ...,
++ * int have_ca), so a TLS client that was given a CA (MQTT with SYS:MQTT:CA)
++ * must verify the server; everything else keeps lwIP's default. */
++#define ALTCP_MBEDTLS_AUTHMODE \
++	((!is_server && have_ca) ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_OPTIONAL)
+ #endif
+ 
+ #ifndef NDEBUG
+diff --git a/src/mqtt.c b/src/mqtt.c
+index af1b93a..2562727 100644
+--- a/src/mqtt.c
++++ b/src/mqtt.c
+@@ -31,6 +31,9 @@
+ #include "lwip/apps/mqtt.h"
+ #if TLS_SUPPORT
+ #include "lwip/altcp_tls.h"
++#include "lwip/apps/mqtt_priv.h"   /* client->conn, to set the TLS hostname */
++#include "mbedtls/ssl.h"
++#include "mbedtls/x509_crt.h"
+ #endif
+ #endif
+ #include "util_rp2.h"
+@@ -331,6 +334,7 @@ static void mqtt_connect(mqtt_client_t *client)
+ {
+ #if TLS_SUPPORT
+ 	static struct altcp_tls_config *tlsconfig = NULL;
++	static bool tls_verify = false;
+ #endif
+ 	struct mqtt_connect_client_info_t ci;
+ 	char client_id[32];
+@@ -370,11 +374,32 @@ static void mqtt_connect(mqtt_client_t *client)
+ #if TLS_SUPPORT
+ 	if (cfg->mqtt_tls) {
+ 		if (!tlsconfig) {
++			char *ca = NULL;
++			uint32_t ca_len = 0;
++
++			/* With a CA (SYS:MQTT:CA) the broker's certificate must chain
++			 * to it and match the server name; see ALTCP_MBEDTLS_AUTHMODE
++			 * in lwipopts.h. Without one, the broker is not verified. */
++			if (flash_read_file(&ca, &ca_len, MQTT_CA_FILE) || !ca) {
++				ca = NULL;
++				ca_len = 0;
++				log_msg(LOG_WARNING, "MQTT: no broker CA certificate (SYS:MQTT:CA),"
++					" the broker's identity is not verified");
++			}
+ 			cyw43_arch_lwip_begin();
+-			tlsconfig = altcp_tls_create_config_client(NULL, 0);
++			tlsconfig = altcp_tls_create_config_client((const u8_t *)ca, ca_len);
+ 			cyw43_arch_lwip_end();
+-			if (!tlsconfig)
+-				log_msg(LOG_WARNING, "altcp_tls_create_config_client(): failed");
++			tls_verify = (ca != NULL);
++			if (ca)
++				free(ca);
++			if (!tlsconfig) {
++				/* Never fall back to plain TCP: that would send the
++				 * username and password in the clear. */
++				log_msg(LOG_ERR, "MQTT: TLS setup failed, not connecting");
++				t_mqtt_disconnect = get_absolute_time();
++				mqtt_reconnect = 90;
++				return;
++			}
+ 		}
+ 		ci.tls_config = tlsconfig;
+ 		port = MQTT_TLS_PORT;
+@@ -390,6 +415,19 @@ static void mqtt_connect(mqtt_client_t *client)
+ 	cyw43_arch_lwip_begin();
+ 	err = mqtt_client_connect(mqtt_client, &mqtt_server_ip, mqtt_server_port,
+ 				mqtt_connection_cb, 0, &ci);
++#if TLS_SUPPORT
++	/* The TLS handshake starts only once the TCP connection is up, which
++	 * needs lwIP to run again; we still hold the lwIP lock, so the name the
++	 * certificate is checked against is in place before it begins. */
++	if (err == ERR_OK && cfg->mqtt_tls && tls_verify) {
++		mbedtls_ssl_context *ssl = altcp_tls_context(mqtt_client->conn);
++		if (!ssl || mbedtls_ssl_set_hostname(ssl, cfg->mqtt_server) != 0) {
++			log_msg(LOG_ERR, "MQTT: cannot set the TLS host name, disconnecting");
++			mqtt_disconnect(mqtt_client);
++			err = ERR_VAL;
++		}
++	}
++#endif
+ 	cyw43_arch_lwip_end();
+ 	if (err != ERR_OK) {
+ 		log_msg(LOG_WARNING,"mqtt_client_connect(): failed %d", err);
+@@ -400,6 +438,33 @@ static void mqtt_connect(mqtt_client_t *client)
+ 	}
+ }
+ 
++#if TLS_SUPPORT
++/* Check a pasted MQTT broker CA certificate and show what it is.
++ * Returns 0 if it parses as an X.509 certificate. */
++int mqtt_check_ca_pem(const char *pem)
++{
++	mbedtls_x509_crt crt;
++	char buf[160];
++	int res;
++
++	mbedtls_x509_crt_init(&crt);
++	res = mbedtls_x509_crt_parse(&crt, (const unsigned char *)pem, strlen(pem) + 1);
++	if (res == 0) {
++		mbedtls_x509_dn_gets(buf, sizeof(buf), &crt.subject);
++		printf("CA subject: %s\n", buf);
++		printf("Valid: %04d-%02d-%02d to %04d-%02d-%02d\n",
++			crt.valid_from.year, crt.valid_from.mon, crt.valid_from.day,
++			crt.valid_to.year, crt.valid_to.mon, crt.valid_to.day);
++		if (!crt.MBEDTLS_PRIVATE(ca_istrue))
++			printf("Note: not marked as a CA certificate.\n");
++	} else {
++		printf("Not a valid certificate (-0x%04x).\n", -res);
++	}
++	mbedtls_x509_crt_free(&crt);
++	return res;
++}
++#endif
++
+ void fanpico_setup_mqtt_client()
+ {
+ 	if (mqtt_client)
+-- 
+2.43.0
+
