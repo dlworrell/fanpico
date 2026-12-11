@@ -11,3 +11,4 @@ named below; the result matches the branch commit exactly.
 | `C20-https-certificate.patch` | `5571523` (C19 patch file) | `6bb9d0c` (C20) |
 | `C22-mqtt-broker-verification.patch` | `7df09ef` (C20 patch file) | `2a97497` (C22) |
 | `C23-certificate-renewal.patch` | `69e9c0f` (upstream patch package) | `43bbc31` (C23) |
+| `C24-renewal-reboots-expiry.patch` | `02a51ea` (C23 patch file) | `1641f48` (C24) |
