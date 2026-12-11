@@ -142,6 +142,10 @@ double get_vsensor(uint8_t i, struct fanpico_config *config,
 			}
 		}
 	} else if (s->mode == VSMODE_ONEWIRE) {
+#if ONEWIRE_BUS_COUNT > 1
+		/* Fixed per-bus slots: an empty slot must not end the search. */
+		int idx = onewire_slot_of(s->onewire_addr);
+#else
 		uint64_t a = 0;
 		int idx = -1;
 		for (int j = 0; j < ONEWIRE_MAX_COUNT; j++) {
@@ -152,6 +156,7 @@ double get_vsensor(uint8_t i, struct fanpico_config *config,
 				break;
 			}
 		}
+#endif
 #if ONEWIRE_STALE_USES_DEFAULT
 		/* A bound probe that is absent from the bus, or whose last good
 		 * reading is older than this vsensor's timeout, is not a real

@@ -143,6 +143,7 @@ add_executable(fanpico
   src/fault_ladder.c
   src/i2c.c
   src/onewire.c
+  src/onewire_multi.c
   src/filters.c
   src/filter_lossypeak.c
   src/filter_sma.c

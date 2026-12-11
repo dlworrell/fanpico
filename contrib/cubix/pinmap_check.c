@@ -32,11 +32,11 @@ int main(void)
 		{ FAN3_TACHO_READ_PIN, "Fan3 tach" }, { FAN4_TACHO_READ_PIN, "Fan4 tach" },
 		{ SCK_PIN, "LCD SCK" }, { MOSI_PIN, "LCD MOSI" },
 		{ DC_PIN, "LCD DC" }, { CS_PIN, "LCD CS" },
-		{ ONEWIRE_PIN, "1-Wire" }, { FAULT_LADDER_PIN, "fault ladder" },
+		{ ONEWIRE_PIN, "1-Wire bus 1" }, { ONEWIRE_PIN2, "1-Wire bus 2" },
+		{ ONEWIRE_PIN3, "1-Wire bus 3" }, { ONEWIRE_PIN4, "1-Wire bus 4" },
+		{ FAULT_LADDER_PIN, "fault ladder" },
 		/* reserved for later iterations */
-		{ 13, "reserved 1-Wire card 2" }, { 14, "reserved 1-Wire card 3" },
-		{ 15, "reserved 1-Wire card 4" }, { 26, "reserved 12 V monitor" },
-		{ 28, "reserved heartbeat out" },
+		{ 26, "reserved 12 V monitor" }, { 28, "reserved heartbeat out" },
 	};
 	int n = sizeof(used) / sizeof(used[0]);
 
@@ -67,6 +67,11 @@ int main(void)
 	/* the fault ladder needs an ADC pin: GP26-29 are ADC0-3 */
 	if (FAULT_LADDER_PIN - 26 != FAULT_LADDER_ADC)
 		fail("fault ladder pin and ADC channel disagree", FAULT_LADDER_PIN);
+
+	if (ONEWIRE_BUS_COUNT != 4) {
+		printf("FAIL  expected one 1-Wire bus per card (4)\n");
+		failures++;
+	}
 
 	if (FAN_COUNT != 4 || MBFAN_COUNT != 0 || TACHO_READ_MULTIPLEX != 0) {
 		printf("FAIL  expected 4 fans, 0 motherboard inputs, direct tach\n");

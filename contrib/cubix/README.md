@@ -21,10 +21,12 @@ is still required.
 | C13 | eFuse fault ladder on GP27: debounced, latched, `SYS:FAULTS?` / `SYS:FAULTS:CLEAR` | `src/fault_ladder*`, `src/command.c` |
 | C14 | `0400Z_K80` profile for the RP2350-Zero | `src/boards/0400Z_K80.*` |
 | C15 | Rev 5 parts list and the probe plan (one 1-Wire bus per card) | `bom/`, `docs/` |
+| C16 | One 1-Wire bus per card on GP12-GP15: fixed slots, faults stay on their bus, `SYS:ONEWIRE:BUSES?` | `src/onewire_multi.c`, `docs/` |
 
 ## Tests
 
 `contrib/cubix/run_tests.sh` runs the host tests with only a C compiler:
 the fault-ladder decoder (192 resistor and ADC corner checks), a
-debounce/latch simulation of the real `src/fault_ladder.c`, and a check of
-the `0400Z_K80` pin map.
+debounce/latch simulation of the real `src/fault_ladder.c`, a check of
+the `0400Z_K80` pin map, and a four-bus simulation of the real
+`src/onewire_multi.c`.

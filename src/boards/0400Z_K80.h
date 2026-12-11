@@ -12,10 +12,10 @@
      GP1  Fan2 PWM  (PWM0B)      GP9   LCD CS
      GP2  Fan3 PWM  (PWM1A)      GP10  Fan3 tach
      GP3  Fan4 PWM  (PWM1B)      GP11  Fan4 tach
-     GP4  Fan1 tach              GP12  1-Wire bus, card 1 (today: all probes)
-     GP5  Fan2 tach              GP13  reserved: 1-Wire bus, card 2
-     GP6  LCD SCK   (SPI0)       GP14  reserved: 1-Wire bus, card 3
-     GP7  LCD MOSI  (SPI0)       GP15  reserved: 1-Wire bus, card 4
+     GP4  Fan1 tach              GP12  1-Wire bus 1, card K80-1 (slots 1-2)
+     GP5  Fan2 tach              GP13  1-Wire bus 2, card K80-2 (slots 3-4)
+     GP6  LCD SCK   (SPI0)       GP14  1-Wire bus 3, card K80-3 (slots 5-6)
+     GP7  LCD MOSI  (SPI0)       GP15  1-Wire bus 4, card K80-4 (slots 7-8)
      GP26 reserved: 12 V fan-supply monitor (ADC0)
      GP27 eFuse fault ladder (ADC1, C13)
      GP28 reserved: heartbeat output to the independent cutoff
@@ -118,7 +118,14 @@
 
 #define ONEWIRE_SUPPORT 1
 #define ONEWIRE_SHARED  0
+/* C16: one bus per card (Em's C01). The C15 interim solder jumpers that
+ * join buses 2-4 to GP12 must be OPEN with this firmware; if they are
+ * closed, the buses report JOINED and are not read. */
+#define ONEWIRE_BUS_COUNT 4
 #define ONEWIRE_PIN     12
+#define ONEWIRE_PIN2    13
+#define ONEWIRE_PIN3    14
+#define ONEWIRE_PIN4    15
 
 /* CUBIX K80: a bound 1-Wire probe that is missing, or has not been read for
  * longer than its vsensor timeout, reports the vsensor default_temp. */

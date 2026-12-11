@@ -39,6 +39,9 @@
 #ifndef FAULT_LADDER_SUPPORT
 #define FAULT_LADDER_SUPPORT 0
 #endif
+#ifndef ONEWIRE_BUS_COUNT
+#define ONEWIRE_BUS_COUNT 1  /* >1: one 1-Wire bus per pin (onewire_multi.c) */
+#endif
 #if FAULT_LADDER_SUPPORT
 #include "fault_ladder_decode.h"
 #endif
@@ -548,10 +551,23 @@ void fanpico_snmp_startup_trap(bool warmstart);
 
 #endif
 
-/* onewire.c */
+/* onewire.c, or onewire_multi.c when ONEWIRE_BUS_COUNT > 1 */
 void setup_onewire_bus();
 int onewire_read_temps(struct fanpico_config *config, struct fanpico_state *state);
 uint64_t onewire_address(uint sensor);
+#if ONEWIRE_BUS_COUNT > 1
+enum onewire_bus_status {
+	ONEWIRE_BUS_OFF = 0,     /* not initialized */
+	ONEWIRE_BUS_OK = 1,
+	ONEWIRE_BUS_EMPTY = 2,   /* no presence pulse: open, shorted or unplugged */
+	ONEWIRE_BUS_PARASITE = 3,/* a device wants parasite power (probes must be 3-wire) */
+	ONEWIRE_BUS_ERROR = 4,   /* a command failed */
+	ONEWIRE_BUS_JOINED = 5,  /* same probe seen on another bus */
+};
+int onewire_slot_of(uint64_t addr);
+int onewire_bus_info(uint bus, int *pin, uint *status, uint *found, uint32_t *failures);
+const char *onewire_bus_status_str(uint status);
+#endif
 
 /* i2c.c */
 void scan_i2c_bus();

@@ -164,7 +164,18 @@ void set_binary_info(struct fanpico_fw_settings *settings)
 	bi_decl(bi_1pin_with_name(CS_PIN, "LCD CS"));
 #endif
 #if CUBIX_K80_PROFILE && ONEWIRE_SUPPORT && !ONEWIRE_SHARED
+#if ONEWIRE_BUS_COUNT > 1
+	bi_decl(bi_1pin_with_name(ONEWIRE_PIN, "1-Wire bus 1 (card 1 probes)"));
+	bi_decl(bi_1pin_with_name(ONEWIRE_PIN2, "1-Wire bus 2 (card 2 probes)"));
+#if ONEWIRE_BUS_COUNT > 2
+	bi_decl(bi_1pin_with_name(ONEWIRE_PIN3, "1-Wire bus 3 (card 3 probes)"));
+#endif
+#if ONEWIRE_BUS_COUNT > 3
+	bi_decl(bi_1pin_with_name(ONEWIRE_PIN4, "1-Wire bus 4 (card 4 probes)"));
+#endif
+#else
 	bi_decl(bi_1pin_with_name(ONEWIRE_PIN, "1-Wire bus (DS18B20 probes)"));
+#endif
 #endif
 }
 

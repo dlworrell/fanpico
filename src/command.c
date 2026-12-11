@@ -3059,8 +3059,34 @@ const struct cmd_t fault_commands[] = {
 };
 #endif
 
+#if ONEWIRE_SUPPORT && ONEWIRE_BUS_COUNT > 1
+/* SYStem:ONEWIRE:BUSes?  ->  one line per bus:
+ * <bus>,<gpio>,<status>,<devices found>,<failures>
+ * e.g. "2,13,EMPTY,0,0": nothing answers on card 2's bus. */
+static int cmd_onewire_buses(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	int pin;
+	uint status, found;
+	uint32_t failures;
+
+	if (!query)
+		return 1;
+
+	for (uint b = 0; b < ONEWIRE_BUS_COUNT; b++) {
+		if (onewire_bus_info(b, &pin, &status, &found, &failures))
+			continue;
+		printf("%u,%d,%s,%u,%lu\n", b + 1, pin,
+			onewire_bus_status_str(status), found, (unsigned long)failures);
+	}
+	return 0;
+}
+#endif
+
 #if ONEWIRE_SUPPORT
 const struct cmd_t onewire_commands[] = {
+#if ONEWIRE_BUS_COUNT > 1
+	{ "BUSes",     3, NULL,              cmd_onewire_buses },
+#endif
 	{ "SENsors",   3, NULL,              cmd_onewire_sensors },
 	{ 0, 0, 0, 0 }
 };

@@ -6,6 +6,8 @@
 # 2. fault_ladder_sim:  the real src/fault_ladder.c (debounce, latch, clear),
 #    compiled from a copy placed beside stubs/ so the stub fanpico.h is used.
 # 3. pinmap_check:      the 0400Z_K80 pin map against RP2350-Zero and firmware rules.
+# 4. onewire_sim:       the real src/onewire_multi.c (one bus per card) on
+#    four simulated buses, compiled beside stubs_onewire/.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../src
@@ -24,3 +26,11 @@ $CC -std=gnu99 -Wall -Wextra -Werror -I"$work" -I"$src" -o "$work/fault_ladder_s
 
 $CC -std=c99 -Wall -Wextra -Werror -I"$src" -o "$work/pinmap_check" "$here/pinmap_check.c"
 "$work/pinmap_check"
+
+ow=$work/onewire
+mkdir -p "$ow"
+cp -R "$here/stubs_onewire/." "$ow/"
+cp "$src/onewire_multi.c" "$ow/onewire_multi.c"
+$CC -std=gnu11 -Wall -Wextra -Werror -I"$ow" -o "$ow/onewire_sim" \
+	"$here/onewire_sim.c" "$ow/onewire_multi.c"
+"$ow/onewire_sim" "$@"
