@@ -157,6 +157,12 @@ void set_binary_info(struct fanpico_fw_settings *settings)
 #if FAULT_LADDER_SUPPORT
 	bi_decl(bi_1pin_with_name(FAULT_LADDER_PIN, "eFuse fault ladder (analog input)"));
 #endif
+#if CUBIX_K80_PROFILE && LCD_DISPLAY && !SPI_SHARED
+	bi_decl(bi_1pin_with_name(SCK_PIN, "LCD SCK (SPI0)"));
+	bi_decl(bi_1pin_with_name(MOSI_PIN, "LCD MOSI (SPI0)"));
+	bi_decl(bi_1pin_with_name(DC_PIN, "LCD DC"));
+	bi_decl(bi_1pin_with_name(CS_PIN, "LCD CS"));
+#endif
 #if CUBIX_K80_PROFILE && ONEWIRE_SUPPORT && !ONEWIRE_SHARED
 	bi_decl(bi_1pin_with_name(ONEWIRE_PIN, "1-Wire bus (DS18B20 probes)"));
 #endif

@@ -5,6 +5,7 @@
 # 1. fault_ladder_test: the pure decoder in src/fault_ladder_decode.h
 # 2. fault_ladder_sim:  the real src/fault_ladder.c (debounce, latch, clear),
 #    compiled from a copy placed beside stubs/ so the stub fanpico.h is used.
+# 3. pinmap_check:      the 0400Z_K80 pin map against RP2350-Zero and firmware rules.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../src
@@ -20,3 +21,6 @@ cp "$src/fault_ladder.c" "$work/fault_ladder.c"
 $CC -std=gnu99 -Wall -Wextra -Werror -I"$work" -I"$src" -o "$work/fault_ladder_sim" \
 	"$here/fault_ladder_sim.c" "$work/fault_ladder.c"
 "$work/fault_ladder_sim" "$@"
+
+$CC -std=c99 -Wall -Wextra -Werror -I"$src" -o "$work/pinmap_check" "$here/pinmap_check.c"
+"$work/pinmap_check"
