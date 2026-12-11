@@ -45,28 +45,36 @@ $CC -O1 -Wall -Wextra -Werror -Wno-unused-parameter $defs $inc -c "$here/renew_t
 $CC -o "$w/t" "$w/test.o" "$w/tls_renew.o" "$w/netlink_ppp.o" $objs
 
 # ---- a throwaway step-ca: certificates of 3 minutes ----
+# (renewal after expiry is off at first; phase 4 turns it on)
 export STEPPATH="$w/step" NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 port=$((19000 + $$ % 1000))
 printf 'renew-test-only\n' > "$w/pw"
 "$STEP" ca init --deployment-type standalone --name "Renew Test CA" --dns 10.42.0.1 \
 	--dns 127.0.0.1 --address "127.0.0.1:$port" --provisioner test \
 	--password-file "$w/pw" --provisioner-password-file "$w/pw" > "$w/init.log" 2>&1
-python3 - "$STEPPATH" "$port" <<'EOF'
+ca_config() { # allowRenewalAfterExpiry: true|false
+	python3 - "$STEPPATH" "$port" "$1" <<'EOF'
 import json, sys
 p = sys.argv[1] + '/config/ca.json'; c = json.load(open(p))
 c['authority']['claims'] = {"minTLSCertDuration": "1m", "defaultTLSCertDuration": "3m",
-                            "maxTLSCertDuration": "24h"}
+                            "maxTLSCertDuration": "24h",
+                            "allowRenewalAfterExpiry": sys.argv[3] == "true"}
 json.dump(c, open(p, 'w'), indent=2)
 p = sys.argv[1] + '/config/defaults.json'; d = json.load(open(p))
 d['ca-url'] = 'https://127.0.0.1:' + sys.argv[2]; json.dump(d, open(p, 'w'), indent=2)
 EOF
-"$STEPCA" --password-file "$w/pw" "$STEPPATH/config/ca.json" > "$w/ca.log" 2>&1 &
-capid=$!
-i=0
-until curl -s --cacert "$STEPPATH/certs/root_ca.crt" "https://127.0.0.1:$port/health" | grep -q ok; do
-	i=$((i + 1)); [ $i -gt 60 ] && { echo "step-ca did not start"; cat "$w/ca.log"; exit 1; }
-	sleep 0.5
-done
+}
+ca_start() {
+	"$STEPCA" --password-file "$w/pw" "$STEPPATH/config/ca.json" >> "$w/ca.log" 2>&1 &
+	capid=$!
+	i=0
+	until curl -s --cacert "$STEPPATH/certs/root_ca.crt" "https://127.0.0.1:$port/health" | grep -q ok; do
+		i=$((i + 1)); [ $i -gt 60 ] && { echo "step-ca did not start"; cat "$w/ca.log"; exit 1; }
+		sleep 0.5
+	done
+}
+ca_config false
+ca_start
 
 # ---- controller flash: key, enrollment certificate, root, server ----
 fl=$w/flash; u=$w/unit; mkdir "$fl" "$u"
@@ -92,4 +100,34 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$u
 openssl x509 -req -in "$w/dev.csr" -CA "$u/fakeroot.crt" -CAkey "$u/fake.key" -CAcreateserial -days 1 -out "$u/fakeca.crt" 2>/dev/null
 openssl x509 -in "$fl/cert.pem" -noout -serial -dates | sed 's/^/    enrollment certificate: /'
 
-timeout 600 "$w/t" "$fl" "$u" "$port"
+# C24: a second controller whose certificate (1 minute) will have expired
+# by the time phases 3 and 4 run
+fx=$w/flash-expired; mkdir "$fx"
+openssl ecparam -name prime256v1 -genkey -noout -out "$fx/key.pem" 2>/dev/null
+openssl req -new -key "$fx/key.pem" -subj /CN=cubix-k80 -addext "subjectAltName=DNS:cubix-k80" -out "$w/x.csr" 2>/dev/null
+sign "$w/x.csr" "$fx/cert.pem" 1m
+cp "$STEPPATH/certs/root_ca.crt" "$fx/stepca-root.pem"
+printf '10.42.0.1:9443' > "$fx/stepca.cfg"
+xserial=$(openssl x509 -in "$fx/cert.pem" -noout -serial)
+
+fail=0
+# 1. C23 checks plus saving to flash
+timeout 600 "$w/t" "$fl" "$u" "$port" full || fail=1
+# 2. reboot: the saved certificate is served from boot
+timeout 300 "$w/t" "$fl" "$u" "$port" reboot || fail=1
+# 3. expired, step-ca does not allow renewal after expiry
+until ! openssl x509 -in "$fx/cert.pem" -noout -checkend 0 > /dev/null; do sleep 5; done
+timeout 300 "$w/t" "$fx" "$u" "$port" expired-refused || fail=1
+# 4. step-ca restarted with allowRenewalAfterExpiry: renewed with a token
+kill "$capid"; wait "$capid" 2>/dev/null || true
+ca_config true
+ca_start
+timeout 300 "$w/t" "$fx" "$u" "$port" expired || fail=1
+if openssl x509 -in "$fx/cert.pem" -noout -checkend 30 > /dev/null \
+   && [ "$(openssl x509 -in "$fx/cert.pem" -noout -serial)" != "$xserial" ]; then
+	echo "ok    OpenSSL: the saved certificate is new and valid again"
+else
+	echo "FAIL  OpenSSL: the saved certificate is new and valid again"; fail=1
+fi
+[ $fail = 0 ] && echo "renewal C23+C24: all passed" || echo "renewal C23+C24: FAILED"
+exit $fail

@@ -28,6 +28,7 @@ is still required.
 | C20 | HTTPS certificate: self-signed on first boot; `SYS:TLS:CSR?` for a provider's certificate; `SYS:TLS:STATUS?` | `src/tls_cert.c`, `tls_test/`, `docs/` |
 | C22 | MQTT broker verification: CA required (`SYS:MQTT:CA`), name checked, no plain-TCP fallback; TLS client checking made mandatory; connection slots sized for TLS | `src/mqtt.c`, `mqtt_tls_test/`, `docs/` |
 | C23 | HTTPS certificate renewal from step-ca, renew-only: mutual-TLS renewal at half-life with back-off, new certificate for new handshakes without restarting HTTPS, RAM only; `SYS:TLS:RENEW:*` | `src/tls_renew.c`, `renew_test/`, `docs/` |
+| C24 | Renewal survives reboots and outages: each renewed certificate saved to flash; an expired one renewed with a token signed by the same key (step-ca `allowRenewalAfterExpiry`) | `src/tls_renew.c`, `renew_test/`, `docs/` |
 
 `contrib/cubix/upstream/` holds a patch for upstream fanpico, prepared
 from C22: MQTT broker verification with an optional `SYS:MQTT:CA`. It

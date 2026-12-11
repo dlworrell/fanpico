@@ -23,8 +23,10 @@
 #    and the right name gets the connection (and the password).
 # 10. renew_test:       the real src/tls_renew.c renews the HTTPS certificate
 #    from a real step-ca over the PPP link; new connections get each new
-#    certificate, an open session survives (needs step and step-ca,
-#    skipped otherwise).
+#    certificate, an open session survives; C24: renewals are saved to
+#    flash and served after a reboot, and an expired certificate is renewed
+#    with a token when step-ca allows it (needs step and step-ca, skipped
+#    otherwise).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../src

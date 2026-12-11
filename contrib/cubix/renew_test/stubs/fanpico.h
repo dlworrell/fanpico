@@ -19,6 +19,8 @@ void tls_renew_init(void);
 void tls_renew_poll(void);
 void tls_renew_now(void);
 void tls_renew_get(unsigned *renewals, unsigned *failures, const char **serial);
+void tls_renew_get_c24(unsigned *by_token, unsigned *saves, const char **last_err);
+char *tls_renew_token(void);
 int tls_renew_install_chain(const char *pem);
 int tls_renew_handle_response(const char *resp, size_t len);
 int tls_renew_print_status(void);

@@ -15,11 +15,17 @@
      it chains to that root.
    - Renew at half of the remaining lifetime when the clock is set (SNTP),
      otherwise at half of the certificate's lifetime counted from when it
-     was received. On failure, retry with back-off while the old
-     certificate is still valid.
-   - Renewed certificates are kept in RAM only. After a reboot the
-     certificate in flash (cert.pem, the enrollment certificate) is used
-     and renewed again.
+     was received. On failure, retry with back-off.
+   - C24: each renewed chain is saved to flash (cert.pem), so a reboot
+     comes back with the latest certificate. The write happens from
+     tls_renew_poll(), outside lwIP callbacks.
+   - C24: once the certificate has expired (clock set by SNTP), mutual TLS
+     can no longer work, so the controller renews with a token instead,
+     as `step ca renew` does: a JWT signed with the same key, carrying the
+     expired chain in its x5cInsecure header (iss step-ca-client/1.0, sub
+     = the certificate's CN, aud https://<server>/1.0/renew, valid 5
+     minutes). step-ca accepts it only with allowRenewalAfterExpiry.
+     Still renew-only: same key, same identity.
    - Hot reload: the HTTPS server's mbedTLS config gets a certificate
      callback that hands the newest certificate to every new handshake.
      Open sessions are not affected (a TLS session does not need the
@@ -49,6 +55,12 @@
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/pk.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/sha256.h"
+#include "mbedtls/base64.h"
+#include "mbedtls/asn1.h"
+#include "mbedtls/oid.h"
 
 #ifdef TLS_RENEW_ROOT_FILE
 #define RENEW_ROOT_FILE  TLS_RENEW_ROOT_FILE
@@ -68,6 +80,7 @@
 #define RENEW_BACKOFF_MIN_S 15
 #define RENEW_BACKOFF_MAX_S 600
 #define CLOCK_VALID_AFTER 1735689600 /* 2025-01-01: SNTP has set the clock */
+#define TOKEN_LIFETIME_S  300
 
 enum renew_state { R_IDLE, R_RESOLVING, R_CONNECTING, R_WAITING };
 
@@ -91,6 +104,11 @@ static struct {
 	unsigned renewals, failures;
 	char last_err[96];
 	bool expired_logged;
+	bool save_pending;       /* C24: write cur_pem to flash from the poll loop */
+	unsigned saves, save_failures;
+	unsigned by_token;       /* renewals done with an after-expiry token */
+	bool use_token;          /* the attempt in progress uses a token */
+	char *token;
 	enum renew_state st;
 	struct altcp_pcb *pcb;
 	struct altcp_tls_config *ccfg;
@@ -264,6 +282,9 @@ int tls_renew_install_chain(const char *pem)
 	note_cert(&R.slot[idx]);
 	R.got_ms = now_ms();
 	R.renewals++;
+	if (R.use_token)
+		R.by_token++;
+	R.save_pending = true;
 	R.expired_logged = false;
 	R.last_err[0] = 0;
 	schedule_renewal();
@@ -348,6 +369,160 @@ out:
 	return res;
 }
 
+/* ---- C24: renewal token for an expired certificate ---- */
+
+/* base64url without padding; returns the length, or -1 */
+static int b64url(const unsigned char *in, size_t len, char *out, size_t outsz)
+{
+	size_t n, i;
+
+	if (mbedtls_base64_encode((unsigned char *)out, outsz, &n, in, len))
+		return -1;
+	while (n && out[n - 1] == '=')
+		n--;
+	for (i = 0; i < n; i++) {
+		if (out[i] == '+')
+			out[i] = '-';
+		else if (out[i] == '/')
+			out[i] = '_';
+	}
+	out[n] = 0;
+	return (int)n;
+}
+
+/* DER ECDSA signature -> the 64-byte r||s that JWS ES256 uses */
+static int ecdsa_der_to_raw(const unsigned char *der, size_t len, unsigned char raw[64])
+{
+	unsigned char *p = (unsigned char *)der;
+	const unsigned char *end = der + len;
+	size_t l;
+
+	if (mbedtls_asn1_get_tag(&p, end, &l, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE))
+		return -1;
+	for (int i = 0; i < 2; i++) {
+		if (mbedtls_asn1_get_tag(&p, end, &l, MBEDTLS_ASN1_INTEGER))
+			return -1;
+		while (l > 32 && *p == 0) {
+			p++;
+			l--;
+		}
+		if (l > 32)
+			return -1;
+		memset(raw + i * 32, 0, 32 - l);
+		memcpy(raw + i * 32 + 32 - l, p, l);
+		p += l;
+	}
+	return 0;
+}
+
+static const mbedtls_x509_buf *subject_cn(const mbedtls_x509_crt *crt)
+{
+	const mbedtls_x509_name *n;
+
+	for (n = &crt->subject; n; n = n->next) {
+		if (!MBEDTLS_OID_CMP(MBEDTLS_OID_AT_CN, &n->oid))
+			return &n->val;
+	}
+	return NULL;
+}
+
+/* A renewal token for the current chain, signed with our key; malloc'd.
+ * Needs the clock (SNTP). */
+char *tls_renew_token(void)
+{
+	static const char pers[] = "fanpico-tls-renew";
+	mbedtls_entropy_context entropy;
+	mbedtls_ctr_drbg_context drbg;
+	mbedtls_x509_crt chain;
+	const mbedtls_x509_crt *c;
+	const mbedtls_x509_buf *cn;
+	unsigned char hash[32], sig[80], raw[64], jti[16];
+	char *hdr = NULL, *claims = NULL, *tok = NULL, *b64 = NULL;
+	size_t hdr_sz, slen, toklen;
+	char sub[64], jtihex[33];
+	int64_t now = (int64_t)time(NULL);
+	int n, ok = 0;
+
+	mbedtls_x509_crt_init(&chain);
+	mbedtls_entropy_init(&entropy);
+	mbedtls_ctr_drbg_init(&drbg);
+	if (!clock_valid() || !R.key_ok || !R.cur_pem
+	    || mbedtls_x509_crt_parse(&chain, (const unsigned char *)R.cur_pem,
+				      strlen(R.cur_pem) + 1)
+	    || !(cn = subject_cn(&chain)) || cn->len >= sizeof(sub)
+	    || mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+				     (const unsigned char *)pers, sizeof(pers) - 1)
+	    || mbedtls_ctr_drbg_random(&drbg, jti, sizeof(jti))) {
+		snprintf(R.last_err, sizeof(R.last_err), "cannot make a renewal token");
+		goto out;
+	}
+	memcpy(sub, cn->p, cn->len);
+	sub[cn->len] = 0;
+	for (int i = 0; i < 16; i++)
+		snprintf(jtihex + 2 * i, 3, "%02x", jti[i]);
+
+	/* header: {"alg":"ES256","typ":"JWT","x5cInsecure":["<std b64 DER>",...]} */
+	hdr_sz = 64;
+	for (c = &chain; c && c->raw.len; c = c->next)
+		hdr_sz += (c->raw.len + 2) / 3 * 4 + 4;
+	if (!(hdr = malloc(hdr_sz)) || !(b64 = malloc(hdr_sz)))
+		goto oom;
+	strcpy(hdr, "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"x5cInsecure\":[");
+	for (c = &chain; c && c->raw.len; c = c->next) {
+		size_t bl;
+		if (mbedtls_base64_encode((unsigned char *)b64, hdr_sz, &bl, c->raw.p, c->raw.len))
+			goto oom;
+		b64[bl] = 0;
+		strcat(hdr, c == &chain ? "\"" : ",\"");
+		strcat(hdr, b64);
+		strcat(hdr, "\"");
+	}
+	strcat(hdr, "]}");
+	if (!(claims = malloc(400)))
+		goto oom;
+	snprintf(claims, 400, "{\"aud\":\"https://%s:%u/1.0/renew\",\"iss\":\"step-ca-client/1.0\","
+		 "\"sub\":\"%s\",\"iat\":%lld,\"nbf\":%lld,\"exp\":%lld,\"jti\":\"%s\"}",
+		 R.host, R.port, sub, (long long)now, (long long)now,
+		 (long long)(now + TOKEN_LIFETIME_S), jtihex);
+
+	toklen = (strlen(hdr) + strlen(claims)) * 4 / 3 + 200;
+	if (!(tok = malloc(toklen)))
+		goto oom;
+	if ((n = b64url((unsigned char *)hdr, strlen(hdr), tok, toklen)) < 0)
+		goto oom;
+	tok[n++] = '.';
+	if (b64url((unsigned char *)claims, strlen(claims), tok + n, toklen - n) < 0)
+		goto oom;
+	/* sign "<header>.<claims>" with ES256 */
+	if (mbedtls_sha256((unsigned char *)tok, strlen(tok), hash, 0)
+	    || mbedtls_pk_sign(&R.key, MBEDTLS_MD_SHA256, hash, sizeof(hash), sig, sizeof(sig),
+			       &slen, mbedtls_ctr_drbg_random, &drbg)
+	    || ecdsa_der_to_raw(sig, slen, raw)) {
+		snprintf(R.last_err, sizeof(R.last_err), "cannot sign the renewal token");
+		goto out;
+	}
+	n = strlen(tok);
+	tok[n++] = '.';
+	if (b64url(raw, sizeof(raw), tok + n, toklen - n) < 0)
+		goto oom;
+	ok = 1;
+	goto out;
+oom:
+	snprintf(R.last_err, sizeof(R.last_err), "out of memory (renewal token)");
+out:
+	free(hdr);
+	free(claims);
+	free(b64);
+	if (!ok) {
+		free(tok);
+		tok = NULL;
+	}
+	mbedtls_x509_crt_free(&chain);
+	mbedtls_ctr_drbg_free(&drbg);
+	mbedtls_entropy_free(&entropy);
+	return tok;
+}
+
 /* ---- renewal client ---- */
 
 /* The client config is freed only from tls_renew_poll(), never inside an
@@ -374,6 +549,8 @@ static void end_connection(void)
 	free(R.rx);
 	R.rx = NULL;
 	R.rx_len = 0;
+	free(R.token);
+	R.token = NULL;
 	R.st = R_IDLE;
 }
 
@@ -395,10 +572,11 @@ static void renew_failed(const char *why)
 	R.next_ms = now_ms() + (uint64_t)R.backoff_s * 1000;
 	log_msg(LOG_WARNING, "TLS: certificate renewal failed: %s; retry in %lu s",
 		R.last_err, (unsigned long)R.backoff_s);
-	if (clock_valid() && (int64_t)time(NULL) >= R.not_after && !R.expired_logged) {
+	if (R.use_token && !R.expired_logged) {
 		R.expired_logged = true;
-		log_msg(LOG_ERR, "TLS: the certificate has expired; step-ca will not renew"
-			" it over mutual TLS. Load a new one with SYS:TLS:CERT.");
+		log_msg(LOG_ERR, "TLS: the certificate has expired and renewal with a"
+			" token failed; step-ca needs allowRenewalAfterExpiry, or load a"
+			" new certificate with SYS:TLS:CERT.");
 	}
 }
 
@@ -462,18 +640,29 @@ static void renew_err(void *arg, err_t err)
 
 static err_t renew_connected(void *arg, struct altcp_pcb *pcb, err_t err)
 {
-	char req[160];
+	char *req;
+	size_t sz = 200 + (R.token ? strlen(R.token) : 0);
 	int n;
+	err_t werr;
 
 	(void)arg;
 	if (err != ERR_OK) {
 		fail_in_callback(pcb, "TLS connection to step-ca failed");
 		return ERR_ABRT;
 	}
-	/* HTTP/1.0: no chunked encoding; step-ca closes when done */
-	n = snprintf(req, sizeof(req), "POST /1.0/renew HTTP/1.0\r\nHost: %s\r\n"
-		"Accept: application/json\r\nContent-Length: 0\r\n\r\n", R.host);
-	if (altcp_write(pcb, req, n, TCP_WRITE_FLAG_COPY) != ERR_OK) {
+	if (!(req = malloc(sz))) {
+		fail_in_callback(pcb, "out of memory");
+		return ERR_ABRT;
+	}
+	/* HTTP/1.0: no chunked encoding; step-ca closes when done. With an
+	 * expired certificate the token takes the place of mutual TLS. */
+	n = snprintf(req, sz, "POST /1.0/renew HTTP/1.0\r\nHost: %s\r\n%s%s%s"
+		"Accept: application/json\r\nContent-Length: 0\r\n\r\n", R.host,
+		R.token ? "Authorization: Bearer " : "", R.token ? R.token : "",
+		R.token ? "\r\n" : "");
+	werr = altcp_write(pcb, req, n, TCP_WRITE_FLAG_COPY);
+	free(req);
+	if (werr != ERR_OK) {
 		fail_in_callback(pcb, "cannot send the request");
 		return ERR_ABRT;
 	}
@@ -487,10 +676,22 @@ static void renew_connect(void)
 	mbedtls_ssl_context *ssl;
 
 	free_client_config();
-	R.ccfg = altcp_tls_create_config_client_2wayauth(
-		(const u8_t *)R.root_pem, strlen(R.root_pem) + 1,
-		(const u8_t *)R.key_pem, strlen(R.key_pem) + 1, NULL, 0,
-		(const u8_t *)R.cur_pem, strlen(R.cur_pem) + 1);
+	/* C24: an expired certificate can't authenticate a TLS handshake;
+	 * renew with a token signed by our key instead */
+	R.use_token = clock_valid() && (int64_t)time(NULL) >= R.not_after;
+	if (R.use_token) {
+		if (!(R.token = tls_renew_token())) {
+			renew_failed(NULL);
+			return;
+		}
+		R.ccfg = altcp_tls_create_config_client((const u8_t *)R.root_pem,
+							strlen(R.root_pem) + 1);
+	} else {
+		R.ccfg = altcp_tls_create_config_client_2wayauth(
+			(const u8_t *)R.root_pem, strlen(R.root_pem) + 1,
+			(const u8_t *)R.key_pem, strlen(R.key_pem) + 1, NULL, 0,
+			(const u8_t *)R.cur_pem, strlen(R.cur_pem) + 1);
+	}
 	if (!R.ccfg) {
 		renew_failed("cannot load the root, key or certificate");
 		return;
@@ -629,6 +830,18 @@ void tls_renew_poll(void)
 	else if (R.st == R_IDLE && now >= R.next_ms)
 		renew_start();
 	netlink_lwip_unlock();
+
+	/* C24: keep the latest certificate across reboots (not from inside an
+	 * lwIP callback, and not holding the lwIP lock while flash is written) */
+	if (R.save_pending && R.cur_pem) {
+		R.save_pending = false;
+		if (flash_write_file(R.cur_pem, strlen(R.cur_pem) + 1, RENEW_CERT_FILE)) {
+			R.save_failures++;
+			log_msg(LOG_ERR, "TLS: cannot save the renewed certificate to flash");
+		} else {
+			R.saves++;
+		}
+	}
 }
 
 void tls_renew_now(void)
@@ -636,7 +849,7 @@ void tls_renew_now(void)
 	R.next_ms = now_ms();
 }
 
-/* for tests and SYS:TLS:RENEW? */
+/* for tests */
 void tls_renew_get(unsigned *renewals, unsigned *failures, const char **serial)
 {
 	if (renewals)
@@ -645,6 +858,16 @@ void tls_renew_get(unsigned *renewals, unsigned *failures, const char **serial)
 		*failures = R.failures;
 	if (serial)
 		*serial = R.serial;
+}
+
+void tls_renew_get_c24(unsigned *by_token, unsigned *saves, const char **last_err)
+{
+	if (by_token)
+		*by_token = R.by_token;
+	if (saves)
+		*saves = R.saves;
+	if (last_err)
+		*last_err = R.last_err;
 }
 
 int tls_renew_print_status(void)
@@ -657,7 +880,7 @@ int tls_renew_print_status(void)
 	}
 	printf("Renewal: step-ca at %s:%u\n", R.host, R.port);
 	printf("Serving: %s certificate, serial %s\n",
-		R.have_renewed ? "renewed (RAM)" : "flash", R.serial);
+		R.have_renewed ? "renewed" : "flash", R.serial);
 	printf("Lifetime: %ld s", (long)(R.not_after - R.not_before));
 	if (clock_valid())
 		printf(", %ld s left", (long)(R.not_after - (int64_t)time(NULL)));
@@ -667,7 +890,10 @@ int tls_renew_print_status(void)
 	else
 		printf("Next renewal: in %lu s\n",
 			(unsigned long)(R.next_ms > now ? (R.next_ms - now) / 1000 : 0));
-	printf("Renewals: %u, failures: %u\n", R.renewals, R.failures);
+	printf("Renewals: %u (%u with a token after expiry), failures: %u\n",
+		R.renewals, R.by_token, R.failures);
+	printf("Saved to flash: %u%s\n", R.saves,
+		R.save_failures ? " (some saves failed)" : "");
 	if (R.last_err[0])
 		printf("Last error: %s\n", R.last_err);
 	return 0;

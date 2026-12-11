@@ -17,7 +17,16 @@
    The client trusts only the step-ca root and checks the name cubix-k80,
    so a probe also proves the served chain is valid.
 
-   Usage: renew_test <flash dir> <unit dir> <step-ca port>
+   Modes (C24):
+     full             the C23 checks, plus: every renewal saved to flash
+     reboot           a new start on the same flash: the saved (renewed)
+                      certificate is served from boot and renewed normally
+     expired-refused  the certificate has expired and step-ca does not
+                      allow renewal after expiry: the token is refused
+     expired          the same, with allowRenewalAfterExpiry: renewed with
+                      a token, served and saved
+
+   Usage: renew_test <flash dir> <unit dir> <step-ca port> [mode]
 */
 
 #define _GNU_SOURCE
@@ -461,6 +470,32 @@ static int cmd(const char *c, char *out, size_t outlen, int timeout_ms)
 static unsigned renewals(void) { unsigned r; tls_renew_get(&r, NULL, NULL); return r; }
 static unsigned fails(void) { unsigned f; tls_renew_get(NULL, &f, NULL); return f; }
 static const char *cur_serial(void) { const char *s; tls_renew_get(NULL, NULL, &s); return s; }
+static unsigned by_token(void) { unsigned t; tls_renew_get_c24(&t, NULL, NULL); return t; }
+static unsigned saves(void) { unsigned v; tls_renew_get_c24(NULL, &v, NULL); return v; }
+static const char *last_err(void) { const char *e; tls_renew_get_c24(NULL, NULL, &e); return e; }
+
+/* serial of the certificate in the controller's flash, as tls_renew prints it */
+static void flash_serial(char *out, size_t len)
+{
+	char *pem = slurp(flashdir, "cert.pem");
+	mbedtls_x509_crt crt;
+	size_t n = 0;
+
+	out[0] = 0;
+	mbedtls_x509_crt_init(&crt);
+	if (!mbedtls_x509_crt_parse(&crt, (unsigned char *)pem, strlen(pem) + 1))
+		for (size_t i = 0; i < crt.serial.len && n + 3 < len; i++)
+			n += snprintf(out + n, len - n, "%02X", crt.serial.p[i]);
+	mbedtls_x509_crt_free(&crt);
+	free(pem);
+}
+
+static void put_file(const char *d, const char *name, const char *text)
+{
+	char p[512]; FILE *fp;
+	snprintf(p, sizeof(p), "%s/%s", d, name);
+	if ((fp = fopen(p, "w"))) { fputs(text, fp); fclose(fp); }
+}
 
 static int wait_renewals(unsigned n, int timeout_s)
 {
@@ -501,6 +536,12 @@ static void unit_tests(void)
 	check("unit: an HTTP 401 from step-ca is refused", tls_renew_handle_response(e401, strlen(e401)) != 0);
 	check("unit: refusals change nothing (serial, renewal count)",
 	      !strcmp(before, cur_serial()) && renewals() == 0);
+	/* C24: the after-expiry token has the JWS compact form header.claims.sig */
+	char *tok = tls_renew_token();
+	check("unit: a renewal token can be made (three JWS parts)",
+	      tok && strchr(tok, '.') && strchr(strchr(tok, '.') + 1, '.')
+	      && !strchr(strchr(strchr(tok, '.') + 1, '.') + 1, '.'));
+	free(tok);
 	free(other_key);
 	free(fake_ca);
 }
@@ -508,10 +549,12 @@ static void unit_tests(void)
 int main(int argc, char **argv)
 {
 	int sv[2], cv[2];
-	char s0[64], s1[64], s2[64], s3[64], r[64];
+	char s0[64], s1[64], s2[64], s3[64], r[64], f[64];
+	const char *mode = argc > 4 ? argv[4] : "full";
 
 	if (argc < 4) return 2;
 	flashdir = argv[1]; unitdir = argv[2]; ca_port = atoi(argv[3]);
+	printf("--- mode: %s\n", mode);
 	setvbuf(stdout, NULL, _IONBF, 0);
 	signal(SIGPIPE, SIG_IGN);
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) || socketpair(AF_UNIX, SOCK_STREAM, 0, cv)) return 2;
@@ -541,6 +584,45 @@ int main(int argc, char **argv)
 	altcp_bind(l, IP_ANY_TYPE, 443);
 	l = altcp_listen(l);
 	altcp_accept(l, echo_accept);
+
+	if (!strcmp(mode, "reboot")) {
+		/* C24: a reboot comes back with the last renewed certificate */
+		char *last = slurp(unitdir, "last.serial");
+		probe(s0, sizeof(s0));
+		check("after a reboot, new connections get the last renewed certificate (from flash)",
+		      s0[0] && !strcmp(s0, last));
+		check("first renewal after the reboot, over mutual TLS", wait_renewals(1, 60) && by_token() == 0);
+		probe(s1, sizeof(s1));
+		check("  ...new connections get it", s1[0] && strcmp(s1, s0) && !strcmp(s1, cur_serial()));
+		poll_ms(500);
+		flash_serial(f, sizeof(f));
+		check("  ...and it is saved to flash", saves() == 1 && !strcmp(f, cur_serial()));
+		free(last);
+		goto done;
+	}
+	if (!strcmp(mode, "expired-refused")) {
+		char before[64];
+		snprintf(before, sizeof(before), "%s", cur_serial());
+		until = sys_now() + 40000;
+		while (fails() < 1 && (int32_t)(sys_now() - until) < 0) poll_ms(100);
+		check("expired certificate, step-ca without allowRenewalAfterExpiry: the token is refused",
+		      fails() >= 1 && renewals() == 0 && strstr(last_err(), "refused"));
+		printf("    last error: %s\n", last_err());
+		flash_serial(f, sizeof(f));
+		check("  ...and nothing changes (served and saved certificate)",
+		      !strcmp(cur_serial(), before) && !strcmp(f, before) && saves() == 0);
+		goto done;
+	}
+	if (!strcmp(mode, "expired")) {
+		check("expired certificate: renewed with a token (allowRenewalAfterExpiry)",
+		      wait_renewals(1, 60) && by_token() == 1);
+		probe(s1, sizeof(s1));
+		check("  ...new connections get the new certificate", s1[0] && !strcmp(s1, cur_serial()));
+		poll_ms(500);
+		flash_serial(f, sizeof(f));
+		check("  ...and it is saved to flash", saves() == 1 && !strcmp(f, cur_serial()));
+		goto done;
+	}
 
 	unit_tests();
 
@@ -584,6 +666,14 @@ int main(int argc, char **argv)
 	      s3[0] && strcmp(s3, s2) && !strcmp(s3, cur_serial()));
 	check("the session from before every renewal still works", ping_ok());
 
+	/* C24: each renewal was saved; flash holds the latest */
+	poll_ms(500);
+	flash_serial(f, sizeof(f));
+	check("every renewal saved to flash; flash holds the latest certificate",
+	      saves() == renewals() && !strcmp(f, cur_serial()));
+	put_file(unitdir, "last.serial", cur_serial());
+
+done:
 	tls_renew_print_status();
 	kill(child, SIGTERM);
 	waitpid(child, NULL, 0);
