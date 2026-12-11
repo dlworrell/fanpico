@@ -37,6 +37,11 @@
 #include "cJSON.h"
 #include "b64/ccommon.h"
 #include "fanpico.h"
+#if NETLINK_PPP
+#include "lwip/ip4_addr.h"
+#include "netlink.h"
+#include "netlink_port.h"
+#endif
 #include "command_util.h"
 #include "pico_sensor_lib.h"
 #include "lfs.h"
@@ -3082,6 +3087,30 @@ static int cmd_onewire_buses(const char *cmd, const char *args, int query, struc
 }
 #endif
 
+#if NETLINK_PPP
+/* SYStem:NETLINK?  ->  <state>,<local ip>,<peer ip>,<ups>,<drops>,<overruns>
+ * e.g. "UP,10.42.0.2,10.42.0.1,1,0,0". <overruns> counts bytes or frames
+ * lost in the UART rings. */
+static int cmd_netlink(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	struct netlink_status st;
+	ip4_addr_t a;
+	char local[16], peer[16];
+
+	if (!query)
+		return 1;
+	netlink_get_status(&st);
+	ip4_addr_set_u32(&a, st.local_ip);
+	ip4addr_ntoa_r(&a, local, sizeof(local));
+	ip4_addr_set_u32(&a, st.peer_ip);
+	ip4addr_ntoa_r(&a, peer, sizeof(peer));
+	printf("%s,%s,%s,%lu,%lu,%lu\n", netlink_state_str(st.state), local, peer,
+		(unsigned long)st.ups, (unsigned long)st.drops,
+		(unsigned long)netlink_port_overruns());
+	return 0;
+}
+#endif
+
 #if ONEWIRE_SUPPORT
 const struct cmd_t onewire_commands[] = {
 #if ONEWIRE_BUS_COUNT > 1
@@ -3111,6 +3140,9 @@ const struct cmd_t system_commands[] = {
 	{ "MEMTEST",   7, NULL,              cmd_memtest },
 	{ "MEMory",    3, NULL,              cmd_memory },
 	{ "NAME",      4, NULL,              cmd_name },
+#if NETLINK_PPP
+	{ "NETLINK",   4, NULL,              cmd_netlink },
+#endif
 #if ONEWIRE_SUPPORT
 	{ "ONEWIRE",   7, onewire_commands,  cmd_onewire },
 #endif

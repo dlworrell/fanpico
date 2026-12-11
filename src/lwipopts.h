@@ -1,6 +1,11 @@
 #ifndef _LWIPOPTS_H
 #define _LWIPOPTS_H
 
+#if NETLINK_PPP
+/* CUBIX K80 (C18): lwIP over the PPP link to an external Wi-Fi module */
+#include "lwipopts_netlink.h"
+#else
+
 #include <stdint.h>
 #include "fanpico-compile.h"
 
@@ -147,4 +152,5 @@ void pico_set_system_time(long int sec);
 #define ALTCP_MBEDTLS_LIB_DEBUG     LWIP_DBG_ON
 #define TIMERS_DEBUG                LWIP_DBG_OFF
 
+#endif /* NETLINK_PPP */
 #endif /* __LWIPOPTS_H__ */

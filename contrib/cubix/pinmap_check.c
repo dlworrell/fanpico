@@ -35,8 +35,9 @@ int main(void)
 		{ ONEWIRE_PIN, "1-Wire bus 1" }, { ONEWIRE_PIN2, "1-Wire bus 2" },
 		{ ONEWIRE_PIN3, "1-Wire bus 3" }, { ONEWIRE_PIN4, "1-Wire bus 4" },
 		{ FAULT_LADDER_PIN, "fault ladder" },
-		/* reserved for later iterations */
-		{ 26, "reserved 12 V monitor" }, { 28, "reserved heartbeat out" },
+		{ NETLINK_TX_PIN, "Wi-Fi link TX" }, { NETLINK_RX_PIN, "Wi-Fi link RX" },
+		/* reserved for a later iteration */
+		{ HEARTBEAT_PIN_RESERVED, "reserved heartbeat out" },
 	};
 	int n = sizeof(used) / sizeof(used[0]);
 
@@ -67,6 +68,13 @@ int main(void)
 	/* the fault ladder needs an ADC pin: GP26-29 are ADC0-3 */
 	if (FAULT_LADDER_PIN - 26 != FAULT_LADDER_ADC)
 		fail("fault ladder pin and ADC channel disagree", FAULT_LADDER_PIN);
+
+	/* C18: the Wi-Fi link uses UART0 (function 2). On the RP2350, UART0 TX
+	 * is on GP0/12/16/28 and RX on GP1/13/17/29. */
+	if (NETLINK_UART != 0 ||
+	    !(NETLINK_TX_PIN == 0 || NETLINK_TX_PIN == 12 || NETLINK_TX_PIN == 16 || NETLINK_TX_PIN == 28) ||
+	    !(NETLINK_RX_PIN == 1 || NETLINK_RX_PIN == 13 || NETLINK_RX_PIN == 17 || NETLINK_RX_PIN == 29))
+		fail("Wi-Fi link pins are not a UART0 TX/RX pair", NETLINK_TX_PIN);
 
 	if (ONEWIRE_BUS_COUNT != 4) {
 		printf("FAIL  expected one 1-Wire bus per card (4)\n");

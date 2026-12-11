@@ -23,6 +23,7 @@ is still required.
 | C15 | Rev 5 parts list and the probe plan (one 1-Wire bus per card) | `bom/`, `docs/` |
 | C16 | One 1-Wire bus per card on GP12-GP15: fixed slots, faults stay on their bus, `SYS:ONEWIRE:BUSES?` | `src/onewire_multi.c`, `docs/` |
 | C17 | Rev 6: floating external 12 V supply instead of a USB isolator, input eFuse at about 7 A, eFuse fault budget | `efuse_budget.py`, `bom/`, `docs/` |
+| C18 | PPP link to an external Wi-Fi module on UART0 (GP28/GP29), `SYS:NETLINK?`; heartbeat reservation moves to GP26 | `src/netlink*`, `netlink_test/`, `docs/` |
 
 ## Tests
 
@@ -31,6 +32,11 @@ the fault-ladder decoder (192 resistor and ADC corner checks), a
 debounce/latch simulation of the real `src/fault_ladder.c`, a check of
 the `0400Z_K80` pin map, and a four-bus simulation of the real
 `src/onewire_multi.c`.
+
+`contrib/cubix/netlink_test/build.sh` runs the real `src/netlink_ppp.c`
+against an independent lwIP PPP server over a socketpair: link up, TCP
+echo, link loss, reconnect. It needs lwIP (`LWIP_DIR` or `PICO_SDK_PATH`)
+and is skipped without it; `run_tests.sh` calls it last.
 
 `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
 from datasheet values; it exits non-zero if a check fails.

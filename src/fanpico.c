@@ -40,6 +40,9 @@
 #include "hardware/vreg.h"
 
 #include "fanpico.h"
+#if NETLINK_PPP
+#include "netlink.h"
+#endif
 #include "command_util.h"
 #include "util_rp2.h"
 #include "psram.h"
@@ -262,6 +265,9 @@ static void setup()
 		adc_gpio_init(SENSOR2_READ_PIN);
 #if FAULT_LADDER_SUPPORT
 	fault_ladder_init();
+#endif
+#if NETLINK_PPP
+	netlink_init();
 #endif
 
 	/* Setup GPIO pins... */
@@ -578,6 +584,9 @@ int main()
 		if (time_passed(&t_network, 1)) {
 			network_poll();
 		}
+#if NETLINK_PPP
+		netlink_poll();
+#endif
 		if (time_passed(&t_ram, 1000)) {
 			log_msg(LOG_DEBUG, "update persistent mem start");
 			update_persistent_memory();

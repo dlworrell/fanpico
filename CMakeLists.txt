@@ -248,6 +248,24 @@ if (PICO_CYW43_SUPPORTED) # set by PICO_BOARD=pico_w
   endif()
 endif()
 
+if (FANPICO_BOARD STREQUAL "0400Z_K80")
+  # CUBIX K80 (C18): PPP-over-UART link to an external Wi-Fi module
+  message("Enabling PPP link to the Wi-Fi module...")
+  target_compile_definitions(fanpico PRIVATE NETLINK_PPP=1)
+  target_sources(fanpico PRIVATE
+    src/netlink_ppp.c
+    src/netlink_rp2.c
+    )
+  target_link_libraries(fanpico PRIVATE
+    pico_lwip_core
+    pico_lwip_core4
+    pico_lwip_netif
+    pico_lwip_ppp
+    pico_lwip_arch
+    hardware_uart
+    )
+endif()
+
 target_compile_options(fanpico PRIVATE -Wall)
 #target_compile_options(fanpico PRIVATE -fno-strict-aliasing -fwrapv -fno-aggressive-loop-optimizations)
 #target_compile_options(fanpico PRIVATE -fstack-protector-all)

@@ -157,6 +157,10 @@ void set_binary_info(struct fanpico_fw_settings *settings)
 #if FAULT_LADDER_SUPPORT
 	bi_decl(bi_1pin_with_name(FAULT_LADDER_PIN, "eFuse fault ladder (analog input)"));
 #endif
+#if NETLINK_PPP
+	bi_decl(bi_1pin_with_name(NETLINK_TX_PIN, "Wi-Fi module link UART TX"));
+	bi_decl(bi_1pin_with_name(NETLINK_RX_PIN, "Wi-Fi module link UART RX"));
+#endif
 #if CUBIX_K80_PROFILE && LCD_DISPLAY && !SPI_SHARED
 	bi_decl(bi_1pin_with_name(SCK_PIN, "LCD SCK (SPI0)"));
 	bi_decl(bi_1pin_with_name(MOSI_PIN, "LCD MOSI (SPI0)"));

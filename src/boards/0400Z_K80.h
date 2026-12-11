@@ -16,10 +16,10 @@
      GP5  Fan2 tach              GP13  1-Wire bus 2, card K80-2 (slots 3-4)
      GP6  LCD SCK   (SPI0)       GP14  1-Wire bus 3, card K80-3 (slots 5-6)
      GP7  LCD MOSI  (SPI0)       GP15  1-Wire bus 4, card K80-4 (slots 7-8)
-     GP26 reserved: 12 V fan-supply monitor (ADC0)
+     GP26 reserved: heartbeat output to the independent cutoff
      GP27 eFuse fault ladder (ADC1, C13)
-     GP28 reserved: heartbeat output to the independent cutoff
-     GP29 spare (ADC3)
+     GP28 Wi-Fi module UART0 TX (C18)
+     GP29 Wi-Fi module UART0 RX (C18)
      GP16 on-board WS2812 (not driven yet)
 
    The LCD must use SPI0: libs/bb_spi_lcd-lib hard-codes spi0, and on the
@@ -27,7 +27,12 @@
 
    Reserved pins are left unconfigured, so they stay inputs with the
    RP2350's default pull-down. A heartbeat input on the cutoff therefore
-   sees a steady low ("no permission") until firmware drives GP28.
+   sees a steady low ("no permission") until firmware drives GP26.
+
+   C18 changes from C14: GP28/GP29 now carry the Wi-Fi module link; the
+   heartbeat moves from GP28 to GP26; the dedicated 12 V monitor on GP26
+   is dropped. Loss of the 12 V supply is still seen, by the input eFuse
+   PG flag on the fault ladder (C17) and by every tach reading zero.
 */
 
 
@@ -151,3 +156,14 @@
 /* LCD only. OLED_DISPLAY and TTL_SERIAL are deliberately left undefined:
  * display_oled.c and the serial setup test them with #ifdef / #if. */
 #define LCD_DISPLAY 1
+
+/* CUBIX K80 (C18): PPP link to an external Wi-Fi module on UART0.
+ * Enabled by NETLINK_PPP=1, which CMakeLists.txt sets for this board.
+ * GP28/GP29 are UART0 TX/RX (function 2). 460800 baud leaves an 8 KB RX
+ * ring about 180 ms of slack if the core0 loop stalls. The module must use
+ * the same rate. */
+#define NETLINK_UART      0
+#define NETLINK_TX_PIN    28
+#define NETLINK_RX_PIN    29
+#define NETLINK_BAUD      460800
+#define HEARTBEAT_PIN_RESERVED 26
