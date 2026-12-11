@@ -53,7 +53,7 @@ Em's hold still stands. SAFE-01 (the independent cutoff) is still required.
 | `picotool info -p` | GP12–GP15 declared as "1-Wire bus 1–4 (card N probes)". Every pin has one owner |
 | Stock `0804D`, `pico2` | Still identical code in `onewire.c`, `sensors.c`, `command.c`, `bi_decl.c` and `fanpico.c`. Text 315,868 bytes; the new file compiles to nothing |
 | `0804D_K80` | Builds, 0 warnings, same size as before (one bus, original code) |
-| **Four-bus simulation** (`contrib/cubix/onewire_sim.c`) | Compiles the **real** `onewire_multi.c` against a simulated 1-Wire library with four card buses. **35 of 35 steps pass.** See below |
+| **Four-bus simulation** (`contrib/cubix/onewire_sim.c`) | Compiles the **real** `onewire_multi.c` against a simulated 1-Wire library with four card buses. **34 of 34 steps pass.** See below |
 | The simulation can fail | Three deliberate breakages are each caught: the lookup stopping at an empty slot (1 failure), pins not released (3), joined-bus detection removed (2) |
 | Earlier host tests | Still pass: fault ladder (192 corner checks, 15 steps) and the pin map (19 pins; now also checks 4 buses) |
 
