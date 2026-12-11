@@ -8,3 +8,4 @@ named below; the result matches the branch commit exactly.
 |---|---|---|
 | `C18-wifi-module-link.patch` | `c61f902` (C17) | `8b03eb1` (C18) |
 | `C19-secure-services.patch` | `19a10ed` (C18 patch file) | `30b6435` (C19) |
+| `C20-https-certificate.patch` | `5571523` (C19 patch file) | `6bb9d0c` (C20) |

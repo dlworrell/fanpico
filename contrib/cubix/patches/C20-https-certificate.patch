@@ -1,0 +1,1034 @@
+From 6bb9d0c754aa52114663c2c4ff25b4a666b4995c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 02:35:37 +0000
+Subject: [PATCH] CUBIX K80 C20: self-signed HTTPS certificate on first boot,
+ CSR for a provider
+
+HTTPS no longer needs a certificate pasted in over USB. On the netlink
+build (0400Z_K80):
+
+- First boot: an ECDSA P-256 key and a self-signed certificate for
+  <hostname> and <hostname>.local (or fanpico-<serial>) are made on the
+  device and saved; the SHA-256 fingerprint is logged so the browser
+  warning can be checked.
+- A key with no certificate (after SYS:TLS:CERT DELETE) gets a new
+  self-signed certificate for the same key. An existing certificate is
+  never replaced; a certificate without its key is left alone and HTTPS
+  stays off.
+- HTTPS refuses to start if the certificate does not match the key.
+- SYS:TLS:CSR? prints a signing request for the device key, to get a
+  certificate from a provider; paste it back with SYS:TLS:CERT. The
+  private key never leaves the device.
+- SYS:TLS:STATUS? shows issuer, type, validity, fingerprint and key
+  match.
+
+mbedTLS writing features are enabled for the netlink build only, and
+mbedTLS's x509write.c is added (the SDK's source list misses it).
+
+Tests: tls_test runs the real tls_cert.c on the real mbedTLS with the
+firmware's config and checks every result with OpenSSL: 26/26,
+including a TLS handshake with the generated files and a full provider
+round trip (CSR, test CA signs it, installed, matched, kept). Six
+mutations each caught. run_tests.sh exits 0; policy_check passes.
+
+Builds: 0400Z_K80 text 891,212 (+17 KB), no Fanpico warnings. Stock
+Pico 2 W and Pico 2 builds still identical in code to upstream main
+(552 and 148 objects); 0804D_K80 unchanged.
+
+Not run on hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J5U3mq5doTkYEitckSgG6K
+---
+ CMakeLists.txt                              |   4 +
+ contrib/cubix/README.md                     |   5 +
+ contrib/cubix/docs/C20-HTTPS-Certificate.md | 157 +++++++++
+ contrib/cubix/policy_check.sh               |   3 +-
+ contrib/cubix/run_tests.sh                  |   5 +
+ contrib/cubix/tls_test/run.sh               | 116 +++++++
+ contrib/cubix/tls_test/stubs/fanpico.h      |  21 ++
+ contrib/cubix/tls_test/stubs/util_rp2.h     |   2 +
+ contrib/cubix/tls_test/tls_cert_test.c      | 102 ++++++
+ src/command.c                               |  24 ++
+ src/fanpico.h                               |   7 +
+ src/mbedtls_config.h                        |  10 +
+ src/network_netlink.c                       |  17 +-
+ src/tls_cert.c                              | 340 ++++++++++++++++++++
+ 14 files changed, 808 insertions(+), 5 deletions(-)
+ create mode 100644 contrib/cubix/docs/C20-HTTPS-Certificate.md
+ create mode 100755 contrib/cubix/tls_test/run.sh
+ create mode 100644 contrib/cubix/tls_test/stubs/fanpico.h
+ create mode 100644 contrib/cubix/tls_test/stubs/util_rp2.h
+ create mode 100644 contrib/cubix/tls_test/tls_cert_test.c
+ create mode 100644 src/tls_cert.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 136c21f..1276f00 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -262,6 +262,7 @@ if (FANPICO_BOARD STREQUAL "0400Z_K80")
+     src/netlink_ppp.c
+     src/netlink_rp2.c
+     src/network_netlink.c
++    src/tls_cert.c
+     src/syslog.c
+     src/httpd.c
+     src/mqtt.c
+@@ -270,6 +271,9 @@ if (FANPICO_BOARD STREQUAL "0400Z_K80")
+     src/util_net.c
+     libs/pico-telnetd/src/utils.c
+     libs/pico-telnetd/src/sha512crypt.c
++    # C20: certificate writing needs this mbedTLS 3 file, which the SDK's
++    # pico_mbedtls source list does not include
++    ${PICO_MBEDTLS_PATH}/library/x509write.c
+     )
+   target_link_libraries(fanpico PRIVATE
+     pico_lwip_core
+diff --git a/contrib/cubix/README.md b/contrib/cubix/README.md
+index 9d72ad4..a1c58d5 100644
+--- a/contrib/cubix/README.md
++++ b/contrib/cubix/README.md
+@@ -25,6 +25,7 @@ is still required.
+ | C17 | Rev 6: floating external 12 V supply instead of a USB isolator, input eFuse at about 7 A, eFuse fault budget | `efuse_budget.py`, `bom/`, `docs/` |
+ | C18 | PPP link to an external Wi-Fi module on UART0 (GP28/GP29), `SYS:NETLINK?`; heartbeat reservation moves to GP26 | `src/netlink*`, `netlink_test/`, `docs/` |
+ | C19 | HTTPS, SSH and MQTT over the link: HTTPS only, SSH keys only with host keys made on first boot, Telnet removed, MQTT publish-only over TLS | `src/network_netlink.c`, `src/sshd.c`, `sshd_sim.c`, `policy_check.sh`, `docs/` |
++| C20 | HTTPS certificate: self-signed on first boot; `SYS:TLS:CSR?` for a provider's certificate; `SYS:TLS:STATUS?` | `src/tls_cert.c`, `tls_test/`, `docs/` |
+ 
+ ## Tests
+ 
+@@ -44,5 +45,9 @@ build's SSH rules on the real `src/sshd.c` and `src/ssh_util.c`.
+ `contrib/cubix/policy_check.sh <fanpico.elf>` checks a built 0400Z_K80
+ image for code that must not be in it (plain HTTP, Telnet, SNMP).
+ 
++`contrib/cubix/tls_test/run.sh` (run by `run_tests.sh`) runs the real
++`src/tls_cert.c` on the real mbedTLS and checks the certificates and CSRs
++with OpenSSL. It needs `PICO_SDK_PATH` and `openssl`.
++
+ `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
+ from datasheet values; it exits non-zero if a check fails.
+diff --git a/contrib/cubix/docs/C20-HTTPS-Certificate.md b/contrib/cubix/docs/C20-HTTPS-Certificate.md
+new file mode 100644
+index 0000000..99f26a0
+--- /dev/null
++++ b/contrib/cubix/docs/C20-HTTPS-Certificate.md
+@@ -0,0 +1,157 @@
++# C20: HTTPS certificate, self-signed at first, provider-issued when wanted
++
++CUBIX four-K80 cooling controller, iteration C20. Draft, 2026-12-11.
++**Not flashed or built into hardware.** SAFE-01 (the independent power
++cutoff) is still required and is not affected by anything here.
++
++## What this step does
++
++In C19, HTTPS started only after a certificate and key were pasted in over
++USB. Now the device makes its own on first boot, and can later move to a
++certificate from a provider without the private key ever leaving it.
++
++| Situation | What happens at boot |
++|---|---|
++| No key, no certificate (first boot) | A new ECDSA P-256 key and a self-signed certificate for it are made and saved. The log shows `HTTPS certificate created (self-signed, new key): CN=<name> SHA256 <fingerprint>`. |
++| Key and certificate present | Nothing changes, whoever issued the certificate. |
++| Key present, certificate deleted | A new self-signed certificate is made for the **existing** key. |
++| Certificate present, key missing | Nothing is created or deleted. HTTPS stays off and the log says why. |
++| Certificate does not match the key | HTTPS stays off; the log points to `SYS:TLS:STATUS?`. |
++
++The certificate is issued for `<name>` and `<name>.local`, where
++`<name>` is the configured hostname, or `fanpico-<serial number>` if none
++is set. It is valid from 2025 to 2049: the clock isn't set yet on first
++boot, so the dates are fixed. It is a server certificate (not a CA) for
++TLS server authentication.
++
++**Browsers warn about a self-signed certificate.** That is expected.
++Compare the fingerprint the browser shows with the one in the log, or
++from `SYS:TLS:STATUS?`. If they match, the connection is to this device.
++
++## Using a certificate from a provider
++
++This works with your own CA, or with a public CA that can validate the
++name some other way, for example by DNS.
++
++1. On the device: `SYS:TLS:CSR?` prints a certificate signing request
++   (PEM) for the device's own key, asking for both names.
++2. Submit it to the provider. They return a certificate.
++3. On the device: `SYS:TLS:CERT`, then paste the certificate.
++4. Check with `SYS:TLS:STATUS?`. It should show the provider as issuer
++   and `Matches key: yes`.
++5. Reboot. HTTPS now uses the provider's certificate. It is never
++   replaced automatically.
++
++To go back to self-signed: `SYS:TLS:CERT DELETE` and reboot. The key is
++kept and a new self-signed certificate is made for it.
++
++`SYS:TLS:PKEY` still lets you import a key made elsewhere, with its
++certificate.
++
++**Why not fetch a certificate automatically (ACME / Let's Encrypt)?** It
++doesn't suit this device:
++- ACME's web check needs plain HTTP on port 80 reachable from the
++  internet. This build has no plain HTTP, and the module only forwards
++  ports to allow-listed addresses.
++- ACME's DNS check would need DNS-provider credentials stored on the
++  controller.
++
++The CSR route gets the same result and keeps both the key and any
++credentials off the device.
++
++## Commands (netlink build)
++
++| Command | What it does |
++|---|---|
++| `SYS:TLS:STATUS?` | Subject, issuer, self-signed or CA-issued, validity, SHA-256 fingerprint, whether it matches the key. |
++| `SYS:TLS:CSR?` | Prints a CSR for the device key. |
++| `SYS:TLS:CERT` | Existing: paste a certificate (`?` shows it, `DELETE` removes it). |
++| `SYS:TLS:PKEY` | Existing: paste a key. |
++
++## Firmware changes
++
++| File | Change |
++|---|---|
++| `src/tls_cert.c` (new) | Key and self-signed certificate on first boot; CSR; status; key/certificate match check. Uses mbedTLS, already in the image for HTTPS. |
++| `src/network_netlink.c` | Before starting HTTPS: make the certificate if needed, check it matches the key. |
++| `src/command.c` | `SYS:TLS:CSR?` and `SYS:TLS:STATUS?` (netlink build only). |
++| `src/mbedtls_config.h` | Netlink build only: mbedTLS key, PEM, certificate and CSR writing. |
++| `CMakeLists.txt` | Adds `tls_cert.c`, and mbedTLS's `x509write.c`, which the SDK's mbedTLS source list leaves out although its certificate writers need it. |
++
++## Tests
++
++### `contrib/cubix/tls_test/` (new)
++
++The real `src/tls_cert.c` runs on the real mbedTLS (the SDK's copy, built
++with the firmware's own `mbedtls_config.h`). "Flash" is a directory, so
++OpenSSL can check every result independently.
++
++| Area | Checks | Result |
++|---|---|---|
++| First boot | key and certificate made; stored NUL-terminated as the firmware expects; logged fingerprint equals OpenSSL's | 3 ok |
++| The certificate (checked by OpenSSL) | ECDSA P-256; ecdsa-with-SHA256; CN; both DNS names; not a CA; server authentication; self-signature verifies; matches the key | 8 ok |
++| Use | firmware's match check passes; a real TLS handshake (OpenSSL server with these files, client trusting the certificate) verifies | 2 ok |
++| Later boot | nothing changes | 1 ok |
++| Certificate deleted | new certificate, same key, matching | 2 ok |
++| CSR | OpenSSL verifies its signature; it is for the device key; asks for both names | 3 ok |
++| Provider round trip | a test CA signs the CSR, the result is installed: matches the key; status shows the CA as issuer; not replaced on the next boot | 3 ok |
++| Wrong certificate | mismatch detected; status says `NO` | 2 ok |
++| Certificate without key | refused; certificate left alone | 1 ok |
++| No hostname | CN is `fanpico-<serial>` | 1 ok |
++| Randomness | two first boots make different keys | 1 ok |
++
++All 26 pass.
++
++The first run failed the two name checks. Both names were present, but
++mbedTLS writes them in reverse order and the test expected a fixed order.
++The test now checks each name separately, and the code builds the list so
++the plain name comes first.
++
++**Mutation checks** (each change made to a copy of `tls_cert.c`; every
++check still runs after the first failure):
++
++| Mutation | Failures |
++|---|---|
++| Never create a certificate | 20 |
++| Regenerate every boot (would replace a provider's certificate) | 3 |
++| New key even when one exists | 1 |
++| Key/certificate match check always passes | 2 |
++| No subject-alternative names | 1 |
++| Issue a CA certificate | 1 |
++
++### Other checks
++
++- **`policy_check.sh`** now also requires the certificate code in the
++  image. All checks pass on the 0400Z build.
++- **`run_tests.sh`** runs the certificate test last. It needs
++  `PICO_SDK_PATH` and `openssl` and is skipped without them. Exit code 0,
++  every section passed (114 "ok" lines).
++
++### Builds
++
++| Build | Result |
++|---|---|
++| `0400Z_K80` | No warnings from Fanpico code. Text 874,108 → 891,212 bytes (+17 KB). |
++| `0804D` on Pico 2 W (stock) | Text 1,185,372 bytes. All 552 shared objects identical in code to upstream main. |
++| `0804D` on Pico 2 (stock) | Text 315,868 bytes. All 148 identical. |
++| `0804D_K80` | Text 322,044 bytes, unchanged. |
++
++## Not tested, and limits
++
++- **No hardware.** Key generation time on the RP2350 is not measured. An
++  ECDSA P-256 key and one signature should take well under a few seconds.
++  It happens once, before the watchdog starts.
++- **The firmware's own TLS server was not run with these files.** The
++  test proves the files are valid and usable by a TLS server (OpenSSL's),
++  and that mbedTLS parses them as the firmware does. The firmware's HTTPS
++  server itself is unchanged C19 code.
++- **The self-signed certificate does not expire until 2049.** If you
++  prefer shorter lifetimes, use a provider's certificate.
++
++## Next
++
++- **C21:** Wi-Fi module firmware. This was C20 before this step was added.
++- **Still open:** MQTT broker certificate checking (needs a CA loaded),
++  C06, C07, the GP26 heartbeat, fan start-up current, the reverse-polarity
++  part, the supply choice, the carrier schematic, and the BOM row for the
++  module.
+diff --git a/contrib/cubix/policy_check.sh b/contrib/cubix/policy_check.sh
+index 49a8795..a0a2f81 100755
+--- a/contrib/cubix/policy_check.sh
++++ b/contrib/cubix/policy_check.sh
+@@ -22,7 +22,8 @@ for s in httpd_init telnet_server_init telnet_server_start telnetserver_init \
+ 		echo "ok    $s absent"
+ 	fi
+ done
+-for s in httpd_inits ssh_ensure_host_keys netlink_lwip_lock netlink_init; do
++for s in httpd_inits ssh_ensure_host_keys tls_ensure_server_cert tls_check_pair \
++         netlink_lwip_lock netlink_init; do
+ 	if grep -qx "$s" "$syms"; then
+ 		echo "ok    $s present"
+ 	else
+diff --git a/contrib/cubix/run_tests.sh b/contrib/cubix/run_tests.sh
+index 408a17a..f3bdf8e 100755
+--- a/contrib/cubix/run_tests.sh
++++ b/contrib/cubix/run_tests.sh
+@@ -15,6 +15,9 @@
+ # 7. sshd_sim:          the real src/sshd.c and src/ssh_util.c (netlink build):
+ #    host keys made on first boot, public-key login only, compiled beside
+ #    stubs_sshd/.
++# 8. tls_test:          the real src/tls_cert.c on the real mbedTLS: first-boot
++#    self-signed certificate, CSR, provider certificate, checked with
++#    OpenSSL (needs PICO_SDK_PATH and openssl, skipped otherwise).
+ set -e
+ here=$(cd "$(dirname "$0")" && pwd)
+ src=$here/../../src
+@@ -60,3 +63,5 @@ $CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign
+ "$sd/sshd_sim"
+ 
+ "$here/netlink_test/build.sh"
++
++"$here/tls_test/run.sh"
+diff --git a/contrib/cubix/tls_test/run.sh b/contrib/cubix/tls_test/run.sh
+new file mode 100755
+index 0000000..5c4bafd
+--- /dev/null
++++ b/contrib/cubix/tls_test/run.sh
+@@ -0,0 +1,116 @@
++#!/bin/sh
++# run.sh - C20 certificate test: the real src/tls_cert.c on the real mbedTLS,
++# results checked with OpenSSL. Needs PICO_SDK_PATH (for mbedTLS) and
++# openssl; skipped without them.
++# SPDX-License-Identifier: GPL-3.0-or-later
++set -e
++here=$(cd "$(dirname "$0")" && pwd)
++src=$here/../../../src
++MBED=${PICO_SDK_PATH:+$PICO_SDK_PATH/lib/mbedtls}
++if [ -z "$MBED" ] || [ ! -f "$MBED/library/x509write_crt.c" ] || ! command -v openssl >/dev/null; then
++	echo "tls cert test skipped: needs PICO_SDK_PATH (mbedTLS) and openssl"
++	exit 0
++fi
++CC=${CC:-cc}
++w=$(mktemp -d)
++trap 'rm -rf "$w"' EXIT
++# TLS_TEST_CACHE=<dir> keeps the mbedTLS objects between runs;
++# TLS_CERT_SRC=<file> tests another copy of tls_cert.c (mutation checks)
++cache=${TLS_TEST_CACHE:-$w}
++mkdir -p "$cache"
++defs="-DNETLINK_PPP=1 -DMBEDTLS_CONFIG_FILE=\"mbedtls_config.h\""
++inc="-I$here/stubs -I$src -I$MBED/include -I$MBED/library"
++objs=""
++for f in "$MBED"/library/*.c; do
++	o=$cache/$(basename "$f" .c).o
++	[ -f "$o" ] || $CC -O1 -w $defs $inc -c "$f" -o "$o"
++	objs="$objs $o"
++done
++# compile a copy beside the stubs, so its "fanpico.h" is the stub
++cp "${TLS_CERT_SRC:-$src/tls_cert.c}" "$w/tls_cert.c"
++cp "$here/stubs/fanpico.h" "$here/stubs/util_rp2.h" "$w/"
++$CC -O1 -Wall -Wextra -Werror $defs -I"$w" -I"$src" -I"$MBED/include" -I"$MBED/library" \
++	-c "$w/tls_cert.c" -o "$w/tls_cert.o"
++$CC -O1 -Wall -Wextra -Werror $defs $inc -c "$here/tls_cert_test.c" -o "$w/test.o"
++$CC -o "$w/t" "$w/test.o" "$w/tls_cert.o" $objs
++T=$w/t
++set +e   # from here on every check runs, even after a failure
++f=0
++check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; f=$((f + 1)); fi; }
++pem() { tr -d '\0' < "$1"; }   # files are NUL-terminated, as on the device
++
++d=$w/flash; mkdir "$d"
++# 1. first boot
++out=$($T "$d" first)
++check "first boot: key and certificate created" '[ -s "$d/key.pem" ] && [ -s "$d/cert.pem" ] && echo "$out" | grep -q "result=1"'
++check "first boot: files stored NUL-terminated (as tls.c expects)" '[ "$(tail -c1 "$d/cert.pem" | od -An -tu1 | tr -d " ")" = 0 ]'
++pem "$d/cert.pem" > "$w/c.pem"; pem "$d/key.pem" > "$w/k.pem"
++fp=$(openssl x509 -in "$w/c.pem" -noout -fingerprint -sha256 | sed 's/.*=//')
++check "first boot: logged fingerprint matches OpenSSL's" 'echo "$out" | grep -q "SHA256 $fp"'
++txt=$(openssl x509 -in "$w/c.pem" -noout -text)
++check "openssl: ECDSA P-256 key" 'echo "$txt" | grep -q "prime256v1"'
++check "openssl: signed with ecdsa-with-SHA256" 'echo "$txt" | grep -q "ecdsa-with-SHA256"'
++check "openssl: subject CN=cubix-k80" 'openssl x509 -in "$w/c.pem" -noout -subject | grep -q "CN *= *cubix-k80"'
++san=$(openssl x509 -in "$w/c.pem" -noout -ext subjectAltName)
++check "openssl: SAN has cubix-k80 and cubix-k80.local" 'echo "$san" | grep -q "DNS:cubix-k80\(,\|$\)" && echo "$san" | grep -q "DNS:cubix-k80.local"'
++check "openssl: not a CA; server authentication" 'echo "$txt" | grep -q "CA:FALSE" && echo "$txt" | grep -q "TLS Web Server Authentication"'
++check "openssl: self-signed signature verifies" 'openssl verify -CAfile "$w/c.pem" -partial_chain "$w/c.pem" >/dev/null 2>&1'
++check "openssl: certificate matches key" '[ "$(openssl x509 -in "$w/c.pem" -noout -pubkey)" = "$(openssl pkey -in "$w/k.pem" -pubout)" ]'
++check "tls_check_pair: match" '$T "$d" pair'
++openssl s_server -accept 0 -naccept 1 -cert "$w/c.pem" -key "$w/k.pem" -www > "$w/srv.log" 2>&1 &
++sp=$!; sleep 1
++port=$(grep -o "ACCEPT.*:[0-9]*" "$w/srv.log" | grep -o "[0-9]*$" | head -1)
++hs=$(echo | timeout 5 openssl s_client -connect "127.0.0.1:${port:-1}" -servername cubix-k80 -CAfile "$w/c.pem" -verify_return_error 2>&1 || true)
++kill $sp 2>/dev/null || true
++check "TLS handshake with the generated key and certificate verifies" 'echo "$hs" | grep -q "Verify return code: 0 (ok)"'
++
++# 2. later boot: nothing changes
++cp "$d/cert.pem" "$w/c1"; cp "$d/key.pem" "$w/k1"
++out=$($T "$d" again)
++check "later boot: nothing changed" 'echo "$out" | grep -q "result=0" && cmp -s "$d/cert.pem" "$w/c1" && cmp -s "$d/key.pem" "$w/k1"'
++
++# 3. back to self-signed after SYS:TLS:CERT DELETE: key kept
++rm "$d/cert.pem"
++out=$($T "$d" recert)
++check "cert deleted: new certificate, same key" 'echo "$out" | grep -q "existing key" && cmp -s "$d/key.pem" "$w/k1" && ! cmp -s "$d/cert.pem" "$w/c1"'
++check "cert deleted: new certificate matches the key" '$T "$d" pair'
++
++# 4. provider flow: CSR -> CA signs -> installed
++$T "$d" csr > "$w/req.pem"
++check "CSR: OpenSSL verifies its signature" 'openssl req -in "$w/req.pem" -noout -verify >/dev/null 2>&1'
++check "CSR: for the device key" '[ "$(openssl req -in "$w/req.pem" -noout -pubkey)" = "$(pem "$d/key.pem" | openssl pkey -pubout)" ]'
++rsan=$(openssl req -in "$w/req.pem" -noout -text | grep "DNS:")
++check "CSR: asks for both names" 'echo "$rsan" | grep -q "DNS:cubix-k80\(,\|$\)" && echo "$rsan" | grep -q "DNS:cubix-k80.local"'
++openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$w/ca.key" -out "$w/ca.pem" -subj "/CN=Test Provider CA" -days 30 2>/dev/null
++printf 'subjectAltName=DNS:cubix-k80,DNS:cubix-k80.local\nextendedKeyUsage=serverAuth\n' > "$w/ext"
++openssl x509 -req -in "$w/req.pem" -CA "$w/ca.pem" -CAkey "$w/ca.key" -CAcreateserial -days 30 -extfile "$w/ext" -out "$w/issued.pem" 2>/dev/null
++{ cat "$w/issued.pem"; printf '\0'; } > "$d/cert.pem"   # as SYS:TLS:CERT stores it
++check "provider certificate: matches the device key" '$T "$d" pair'
++st=$($T "$d" status)
++check "provider certificate: status says issued by a CA" 'echo "$st" | grep -q "Issuer: *CN=Test Provider CA" && echo "$st" | grep -q "issued by a certificate authority" && echo "$st" | grep -q "Matches key: yes"'
++out=$($T "$d" again)
++{ cat "$w/issued.pem"; printf '\0'; } > "$w/issued.dev"
++check "provider certificate: not replaced on the next boot" 'echo "$out" | grep -q "result=0" && cmp -s "$d/cert.pem" "$w/issued.dev"'
++
++# 5. wrong certificate (another key): detected
++openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout /dev/null -out "$w/other.pem" -subj "/CN=other" -days 30 2>/dev/null
++{ cat "$w/other.pem"; printf '\0'; } > "$d/cert.pem"
++check "wrong certificate: mismatch detected" '! $T "$d" pair'
++check "wrong certificate: status says NO" '$T "$d" status | grep -q "Matches key: NO"'
++
++# 6. certificate without its key: refused, certificate kept
++rm "$d/key.pem"; cp "$d/cert.pem" "$w/c2"
++out=$($T "$d" orphan)
++check "no key: refused, certificate left alone" 'echo "$out" | grep -q "result=-1" && cmp -s "$d/cert.pem" "$w/c2" && [ ! -e "$d/key.pem" ]'
++
++# 7. no hostname: fanpico-<serial>
++d2=$w/flash2; mkdir "$d2"
++$T "$d2" nohost >/dev/null
++check "no hostname: CN=fanpico-<serial>" 'pem "$d2/cert.pem" | openssl x509 -noout -subject | grep -q "CN *= *fanpico-E66118604B123456"'
++
++# 8. two first boots make different keys (randomness works)
++d3=$w/flash3; mkdir "$d3"; $T "$d3" first >/dev/null
++check "two devices get different keys" '! cmp -s "$d/../flash2/key.pem" "$d3/key.pem"'
++
++[ $f -eq 0 ] && echo "tls cert: all passed" || echo "tls cert: $f failure(s)"
++exit $f
+diff --git a/contrib/cubix/tls_test/stubs/fanpico.h b/contrib/cubix/tls_test/stubs/fanpico.h
+new file mode 100644
+index 0000000..79f09db
+--- /dev/null
++++ b/contrib/cubix/tls_test/stubs/fanpico.h
+@@ -0,0 +1,21 @@
++/* Stub fanpico.h for the C20 certificate test: what src/tls_cert.c uses */
++#ifndef FANPICO_H
++#define FANPICO_H 1
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <stdbool.h>
++#define LOG_ERR    3
++#define LOG_NOTICE 5
++void log_msg(int priority, const char *format, ...);
++struct fanpico_config { char hostname[32]; };
++extern const struct fanpico_config *cfg;
++int flash_read_file(char **bufptr, uint32_t *sizeptr, const char *filename);
++int flash_write_file(const char *buf, uint32_t size, const char *filename);
++int flash_file_size(const char *filename);
++int tls_ensure_server_cert(void);
++int tls_check_pair(void);
++int tls_print_csr(void);
++int tls_print_status(void);
++#endif
+diff --git a/contrib/cubix/tls_test/stubs/util_rp2.h b/contrib/cubix/tls_test/stubs/util_rp2.h
+new file mode 100644
+index 0000000..94992b3
+--- /dev/null
++++ b/contrib/cubix/tls_test/stubs/util_rp2.h
+@@ -0,0 +1,2 @@
++/* Stub util_rp2.h for the C20 certificate test */
++const char *pico_serial_str();
+diff --git a/contrib/cubix/tls_test/tls_cert_test.c b/contrib/cubix/tls_test/tls_cert_test.c
+new file mode 100644
+index 0000000..bdf3b3a
+--- /dev/null
++++ b/contrib/cubix/tls_test/tls_cert_test.c
+@@ -0,0 +1,102 @@
++/* tls_cert_test.c - host test of src/tls_cert.c (CUBIX K80, C20)
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Runs the real tls_cert.c on the real mbedTLS (the SDK's copy, built with
++   the firmware's src/mbedtls_config.h). Flash is a directory: each flash
++   file is a file there, so run.sh can check the results with OpenSSL.
++
++   Usage: tls_cert_test <dir> <step>
++     first      first boot: creates key.pem + cert.pem
++     again      later boot: must change nothing
++     recert     cert.pem deleted beforehand: new cert, same key
++     orphan     key.pem deleted beforehand: must refuse, keep cert.pem
++     nohost     no hostname set: name must be fanpico-<serial>
++     csr        print a CSR for key.pem to stdout
++     pair       exit 0 if cert.pem matches key.pem
++     status     print SYS:TLS:STATUS? output
++*/
++
++#include <stdarg.h>
++#include <sys/stat.h>
++#include "fanpico.h"
++#include "mbedtls/x509_crt.h"
++
++static struct fanpico_config config = { "cubix-k80" };
++const struct fanpico_config *cfg = &config;
++static const char *dir;
++static char logbuf[4096];
++
++void log_msg(int priority, const char *format, ...)
++{
++	va_list ap;
++	(void)priority;
++	va_start(ap, format);
++	vsnprintf(logbuf + strlen(logbuf), sizeof(logbuf) - strlen(logbuf), format, ap);
++	va_end(ap);
++	strcat(logbuf, "\n");
++}
++const char *pico_serial_str() { return "E66118604B123456"; }
++
++static void path(char *p, size_t n, const char *f) { snprintf(p, n, "%s/%s", dir, f); }
++int flash_file_size(const char *f)
++{
++	char p[512]; struct stat st;
++	path(p, sizeof(p), f);
++	return stat(p, &st) ? -2 : (int)st.st_size;
++}
++int flash_read_file(char **buf, uint32_t *size, const char *f)
++{
++	char p[512]; FILE *fp; long n;
++	path(p, sizeof(p), f);
++	if (!(fp = fopen(p, "rb")))
++		return -2;
++	fseek(fp, 0, SEEK_END); n = ftell(fp); rewind(fp);
++	*buf = malloc(n);
++	*size = fread(*buf, 1, n, fp);
++	fclose(fp);
++	return 0;
++}
++int flash_write_file(const char *buf, uint32_t size, const char *f)
++{
++	char p[512]; FILE *fp;
++	path(p, sizeof(p), f);
++	if (!(fp = fopen(p, "wb")))
++		return -5;
++	fwrite(buf, 1, size, fp);
++	fclose(fp);
++	return 0;
++}
++
++/* mbedTLS hooks the firmware gets from the Pico SDK */
++int mbedtls_hardware_poll(void *data, unsigned char *out, size_t len, size_t *olen)
++{
++	FILE *fp = fopen("/dev/urandom", "rb");
++	(void)data;
++	*olen = fp ? fread(out, 1, len, fp) : 0;
++	if (fp) fclose(fp);
++	return *olen == len ? 0 : -1;
++}
++
++int main(int argc, char **argv)
++{
++	int res;
++
++	if (argc < 3)
++		return 2;
++	dir = argv[1];
++	const char *step = argv[2];
++
++	if (!strcmp(step, "csr"))
++		return tls_print_csr() ? 1 : 0;
++	if (!strcmp(step, "pair"))
++		return tls_check_pair() ? 1 : 0;
++	if (!strcmp(step, "status"))
++		return tls_print_status() ? 1 : 0;
++	if (!strcmp(step, "nohost"))
++		config.hostname[0] = 0;
++
++	res = tls_ensure_server_cert();
++	printf("result=%d\n%s", res, logbuf);
++	return 0;
++}
+diff --git a/src/command.c b/src/command.c
+index 4479dd9..f57123a 100644
+--- a/src/command.c
++++ b/src/command.c
+@@ -2168,6 +2168,24 @@ static int cmd_tls_cert(const char *cmd, const char *args, int query, struct pre
+ 	free(buf);
+ 	return res;
+ }
++#if NETLINK_PPP
++/* SYStem:TLS:CSR?  ->  certificate signing request (PEM) for the device's
++ * HTTPS key, to get a certificate from a provider (CUBIX K80, C20) */
++static int cmd_tls_csr(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
++{
++	if (!query)
++		return 1;
++	return (tls_print_csr() ? 2 : 0);
++}
++
++/* SYStem:TLS:STATus?  ->  issuer, type, validity, fingerprint, key match */
++static int cmd_tls_status(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
++{
++	if (!query)
++		return 1;
++	return (tls_print_status() ? 2 : 0);
++}
++#endif
+ #endif /* TLS_SUPPORT */
+ 
+ static int cmd_ssh_auth(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+@@ -3023,7 +3041,13 @@ const struct cmd_t telnet_commands[] = {
+ const struct cmd_t tls_commands[] = {
+ #if TLS_SUPPORT
+ 	{ "CERT",      4, NULL,              cmd_tls_cert },
++#if NETLINK_PPP
++	{ "CSR",       3, NULL,              cmd_tls_csr },
++#endif
+ 	{ "PKEY",      4, NULL,              cmd_tls_pkey },
++#if NETLINK_PPP
++	{ "STATus",    4, NULL,              cmd_tls_status },
++#endif
+ #endif
+ 	{ 0, 0, 0, 0 }
+ };
+diff --git a/src/fanpico.h b/src/fanpico.h
+index 43917ae..8860669 100644
+--- a/src/fanpico.h
++++ b/src/fanpico.h
+@@ -584,6 +584,13 @@ int i2c_read_temps(struct fanpico_config *config);
+ int read_pem_file(char *buf, uint32_t size, uint32_t timeout, bool append);
+ #ifdef WIFI_SUPPORT
+ struct altcp_tls_config* tls_server_config();
++#if NETLINK_PPP
++/* tls_cert.c (CUBIX K80, C20) */
++int tls_ensure_server_cert(void);
++int tls_check_pair(void);
++int tls_print_csr(void);
++int tls_print_status(void);
++#endif
+ #endif
+ 
+ /* pwm.c */
+diff --git a/src/mbedtls_config.h b/src/mbedtls_config.h
+index 60ce7d4..d39f566 100644
+--- a/src/mbedtls_config.h
++++ b/src/mbedtls_config.h
+@@ -73,3 +73,13 @@
+ #define MBEDTLS_DEBUG_C
+ #endif
+ 
++#if NETLINK_PPP
++/* CUBIX K80 (C20): make the HTTPS key, a self-signed certificate and
++ * certificate signing requests on the device (tls_cert.c) */
++#define MBEDTLS_PK_WRITE_C
++#define MBEDTLS_PEM_WRITE_C
++#define MBEDTLS_X509_CREATE_C
++#define MBEDTLS_X509_CRT_WRITE_C
++#define MBEDTLS_X509_CSR_WRITE_C
++#endif
++
+diff --git a/src/network_netlink.c b/src/network_netlink.c
+index 5b7a0c7..fa6fce9 100644
+--- a/src/network_netlink.c
++++ b/src/network_netlink.c
+@@ -9,8 +9,8 @@
+    Security policy, enforced here and in sshd.c / mqtt.c whatever the
+    configuration says:
+    - HTTPS only. The status pages are read-only. Plain HTTP is never
+-     started, and HTTPS needs a certificate and key in flash
+-     (SYS:TLS:CERT, SYS:TLS:PKEY).
++     started. First boot makes a self-signed certificate; a provider's
++     certificate can replace it (tls_cert.c).
+    - SSH: public-key login only, always required; host keys are created on
+      first boot. Changes to settings are made over SSH (or USB).
+    - Telnet is removed entirely: no server, no SYS:TELNET commands. SNMP
+@@ -76,9 +76,18 @@ static void start_https(void)
+ 
+ 	if (cfg->https_port > 0)
+ 		fanpico_https_server_port = cfg->https_port;
++	/* C20: first boot makes a key and a self-signed certificate */
++	if (tls_ensure_server_cert() < 0) {
++		log_msg(LOG_ERR, "HTTPS not started: no usable certificate");
++		return;
++	}
++	if (tls_check_pair() != 0) {
++		log_msg(LOG_ERR, "HTTPS not started: certificate does not match the"
++			" private key (see SYS:TLS:STATUS?)");
++		return;
++	}
+ 	if (!(tls_config = tls_server_config())) {
+-		log_msg(LOG_ERR, "HTTPS not started: no TLS certificate and key"
+-			" (load them with SYS:TLS:CERT and SYS:TLS:PKEY)");
++		log_msg(LOG_ERR, "HTTPS not started: TLS setup failed");
+ 		return;
+ 	}
+ 	httpd_inits(tls_config);
+diff --git a/src/tls_cert.c b/src/tls_cert.c
+new file mode 100644
+index 0000000..cc0a2c8
+--- /dev/null
++++ b/src/tls_cert.c
+@@ -0,0 +1,340 @@
++/* tls_cert.c
++   CUBIX K80 (C20): the HTTPS certificate on the netlink build.
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   - First boot: if there is no certificate, make one. A new ECDSA P-256
++     key is generated on the device (or the existing key.pem is kept) and a
++     self-signed certificate is issued for it, so HTTPS works with no
++     console step. Browsers warn about a self-signed certificate; the log
++     line "HTTPS certificate created ... SHA256 ..." gives the fingerprint
++     to compare with what the browser shows.
++   - Certificate from a provider (your own CA, or a public one): SYS:TLS:CSR?
++     prints a signing request for the device's key. Submit it, paste the
++     issued certificate with SYS:TLS:CERT, reboot. The private key never
++     leaves the device.
++   - SYS:TLS:STATUS? shows who issued the certificate, its dates and
++     fingerprint, and whether it matches the key.
++   - Back to self-signed: SYS:TLS:CERT DELETE and reboot (the key is kept).
++
++   Files: key.pem and cert.pem in flash, NUL-terminated as SYS:TLS:PKEY and
++   SYS:TLS:CERT store them, which is what tls.c and mbedTLS expect.
++*/
++
++#include <stdio.h>
++#include <string.h>
++#include "fanpico.h"
++#include "util_rp2.h"
++
++#if NETLINK_PPP
++
++#include "mbedtls/pk.h"
++#include "mbedtls/ecp.h"
++#include "mbedtls/x509_crt.h"
++#include "mbedtls/x509_csr.h"
++#include "mbedtls/entropy.h"
++#include "mbedtls/ctr_drbg.h"
++#include "mbedtls/sha256.h"
++#include "mbedtls/oid.h"
++
++#define KEY_FILE   "key.pem"
++#define CERT_FILE  "cert.pem"
++#define PEM_MAX    2048
++
++/* Validity of the self-signed certificate. The clock is not set yet on
++ * first boot (no NTP before the link is up), so fixed dates are used. */
++#define SELF_NOT_BEFORE  "20250101000000"
++#define SELF_NOT_AFTER   "20491231235959"
++
++struct rng {
++	mbedtls_entropy_context entropy;
++	mbedtls_ctr_drbg_context drbg;
++};
++
++static int rng_init(struct rng *r)
++{
++	static const char pers[] = "fanpico-tls-cert";
++
++	mbedtls_entropy_init(&r->entropy);
++	mbedtls_ctr_drbg_init(&r->drbg);
++	return mbedtls_ctr_drbg_seed(&r->drbg, mbedtls_entropy_func, &r->entropy,
++				     (const unsigned char *)pers, sizeof(pers) - 1);
++}
++
++static void rng_free(struct rng *r)
++{
++	mbedtls_ctr_drbg_free(&r->drbg);
++	mbedtls_entropy_free(&r->entropy);
++}
++
++/* The name the certificate is issued for: the configured hostname, or
++ * fanpico-<serial number>. */
++static void device_name(char *name, size_t len)
++{
++	if (strlen(cfg->hostname) > 0)
++		snprintf(name, len, "%s", cfg->hostname);
++	else
++		snprintf(name, len, "fanpico-%s", pico_serial_str());
++}
++
++/* SAN list: <name> and <name>.local. mbedTLS writes the list in reverse,
++ * so <name>.local goes first here and <name> comes out first. */
++struct san {
++	mbedtls_x509_san_list node[2];
++	char local[48];
++};
++
++static void make_san(struct san *s, const char *name)
++{
++	memset(s, 0, sizeof(*s));
++	snprintf(s->local, sizeof(s->local), "%s.local", name);
++	s->node[0].node.type = MBEDTLS_X509_SAN_DNS_NAME;
++	s->node[0].node.san.unstructured_name.p = (unsigned char *)s->local;
++	s->node[0].node.san.unstructured_name.len = strlen(s->local);
++	s->node[0].next = &s->node[1];
++	s->node[1].node.type = MBEDTLS_X509_SAN_DNS_NAME;
++	s->node[1].node.san.unstructured_name.p = (unsigned char *)name;
++	s->node[1].node.san.unstructured_name.len = strlen(name);
++	s->node[1].next = NULL;
++}
++
++static int load_key(mbedtls_pk_context *pk, struct rng *r)
++{
++	char *buf = NULL;
++	uint32_t size;
++	int res;
++
++	if (flash_read_file(&buf, &size, KEY_FILE))
++		return -1;
++	res = mbedtls_pk_parse_key(pk, (unsigned char *)buf, size, NULL, 0,
++				   mbedtls_ctr_drbg_random, &r->drbg);
++	memset(buf, 0, size);
++	free(buf);
++	return res;
++}
++
++static int load_cert(mbedtls_x509_crt *crt)
++{
++	char *buf = NULL;
++	uint32_t size;
++	int res;
++
++	if (flash_read_file(&buf, &size, CERT_FILE))
++		return -1;
++	res = mbedtls_x509_crt_parse(crt, (unsigned char *)buf, size);
++	free(buf);
++	return res;
++}
++
++/* "AB:CD:..." SHA-256 of the certificate (DER), as browsers show it */
++static const char *cert_fingerprint(const mbedtls_x509_crt *crt, char *out, size_t len)
++{
++	unsigned char h[32];
++	size_t o = 0;
++
++	mbedtls_sha256(crt->raw.p, crt->raw.len, h, 0);
++	for (int i = 0; i < 32 && o + 3 < len; i++)
++		o += snprintf(out + o, len - o, i ? ":%02X" : "%02X", h[i]);
++	return out;
++}
++
++static int write_self_signed(mbedtls_pk_context *pk, struct rng *r, const char *name)
++{
++	mbedtls_x509write_cert crt;
++	struct san san;
++	char subject[96];
++	unsigned char serial[16];
++	unsigned char *pem;
++	mbedtls_asn1_sequence eku;
++	int res;
++
++	if (!(pem = calloc(1, PEM_MAX)))
++		return -1;
++	snprintf(subject, sizeof(subject), "CN=%s,O=CUBIX K80 controller", name);
++	make_san(&san, name);
++	memset(&eku, 0, sizeof(eku));
++	eku.buf.tag = MBEDTLS_ASN1_OID;
++	eku.buf.p = (unsigned char *)MBEDTLS_OID_SERVER_AUTH;
++	eku.buf.len = MBEDTLS_OID_SIZE(MBEDTLS_OID_SERVER_AUTH);
++
++	mbedtls_x509write_crt_init(&crt);
++	mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
++	mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
++	mbedtls_x509write_crt_set_subject_key(&crt, pk);
++	mbedtls_x509write_crt_set_issuer_key(&crt, pk);
++	res = mbedtls_ctr_drbg_random(&r->drbg, serial, sizeof(serial));
++	serial[0] &= 0x7f;	/* positive */
++	serial[0] |= 0x01;	/* and not zero */
++	if (!res) res = mbedtls_x509write_crt_set_serial_raw(&crt, serial, sizeof(serial));
++	if (!res) res = mbedtls_x509write_crt_set_subject_name(&crt, subject);
++	if (!res) res = mbedtls_x509write_crt_set_issuer_name(&crt, subject);
++	if (!res) res = mbedtls_x509write_crt_set_validity(&crt, SELF_NOT_BEFORE, SELF_NOT_AFTER);
++	if (!res) res = mbedtls_x509write_crt_set_basic_constraints(&crt, 0, -1);
++	if (!res) res = mbedtls_x509write_crt_set_key_usage(&crt, MBEDTLS_X509_KU_DIGITAL_SIGNATURE);
++	if (!res) res = mbedtls_x509write_crt_set_ext_key_usage(&crt, &eku);
++	if (!res) res = mbedtls_x509write_crt_set_subject_alternative_name(&crt, san.node);
++	if (!res) res = mbedtls_x509write_crt_pem(&crt, pem, PEM_MAX,
++						  mbedtls_ctr_drbg_random, &r->drbg);
++	if (!res) res = flash_write_file((const char *)pem, strlen((char *)pem) + 1, CERT_FILE);
++	mbedtls_x509write_crt_free(&crt);
++	free(pem);
++	return res;
++}
++
++int tls_ensure_server_cert(void)
++{
++	mbedtls_pk_context pk;
++	struct rng r;
++	char name[40];
++	bool have_key = flash_file_size(KEY_FILE) > 0;
++	bool have_cert = flash_file_size(CERT_FILE) > 0;
++	int res;
++
++	if (have_cert && have_key)
++		return 0;
++	if (have_cert) {
++		/* a certificate without its key: leave it for the user to fix */
++		log_msg(LOG_ERR, "HTTPS: certificate present but no private key"
++			" (load it with SYS:TLS:PKEY, or delete the certificate)");
++		return -1;
++	}
++
++	device_name(name, sizeof(name));
++	mbedtls_pk_init(&pk);
++	if ((res = rng_init(&r)))
++		goto out;
++
++	if (have_key) {
++		/* keep the existing key (e.g. after SYS:TLS:CERT DELETE) */
++		if ((res = load_key(&pk, &r))) {
++			log_msg(LOG_ERR, "HTTPS: cannot read the private key (-0x%04x)", -res);
++			goto out;
++		}
++	} else {
++		unsigned char *pem = calloc(1, PEM_MAX);
++		if (!pem) {
++			res = -1;
++			goto out;
++		}
++		res = mbedtls_pk_setup(&pk, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY));
++		if (!res) res = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(pk),
++						    mbedtls_ctr_drbg_random, &r.drbg);
++		if (!res) res = mbedtls_pk_write_key_pem(&pk, pem, PEM_MAX);
++		if (!res) res = flash_write_file((const char *)pem, strlen((char *)pem) + 1, KEY_FILE);
++		memset(pem, 0, PEM_MAX);
++		free(pem);
++		if (res) {
++			log_msg(LOG_ERR, "HTTPS: failed to create the private key (%d)", res);
++			goto out;
++		}
++	}
++
++	if ((res = write_self_signed(&pk, &r, name))) {
++		log_msg(LOG_ERR, "HTTPS: failed to create the certificate (%d)", res);
++		goto out;
++	}
++
++	{
++		mbedtls_x509_crt crt;
++		char fp[100];
++
++		mbedtls_x509_crt_init(&crt);
++		if (!load_cert(&crt))
++			log_msg(LOG_NOTICE, "HTTPS certificate created (self-signed%s): CN=%s SHA256 %s",
++				have_key ? ", existing key" : ", new key", name,
++				cert_fingerprint(&crt, fp, sizeof(fp)));
++		mbedtls_x509_crt_free(&crt);
++	}
++	res = 1;
++out:
++	mbedtls_pk_free(&pk);
++	rng_free(&r);
++	return res;
++}
++
++int tls_check_pair(void)
++{
++	mbedtls_pk_context pk;
++	mbedtls_x509_crt crt;
++	struct rng r;
++	int res;
++
++	mbedtls_pk_init(&pk);
++	mbedtls_x509_crt_init(&crt);
++	res = rng_init(&r);
++	if (!res) res = load_key(&pk, &r);
++	if (!res) res = load_cert(&crt);
++	if (!res) res = mbedtls_pk_check_pair(&crt.pk, &pk, mbedtls_ctr_drbg_random, &r.drbg);
++	mbedtls_x509_crt_free(&crt);
++	mbedtls_pk_free(&pk);
++	rng_free(&r);
++	return res;
++}
++
++int tls_print_csr(void)
++{
++	mbedtls_pk_context pk;
++	mbedtls_x509write_csr csr;
++	struct rng r;
++	struct san san;
++	char name[40], subject[96];
++	unsigned char *pem;
++	int res;
++
++	if (!(pem = calloc(1, PEM_MAX)))
++		return -1;
++	device_name(name, sizeof(name));
++	snprintf(subject, sizeof(subject), "CN=%s,O=CUBIX K80 controller", name);
++	make_san(&san, name);
++	mbedtls_pk_init(&pk);
++	mbedtls_x509write_csr_init(&csr);
++	res = rng_init(&r);
++	if (!res && (res = load_key(&pk, &r)))
++		printf("No private key (it is created on first boot).\n");
++	if (!res) {
++		mbedtls_x509write_csr_set_md_alg(&csr, MBEDTLS_MD_SHA256);
++		mbedtls_x509write_csr_set_key(&csr, &pk);
++		res = mbedtls_x509write_csr_set_subject_name(&csr, subject);
++	}
++	if (!res) res = mbedtls_x509write_csr_set_subject_alternative_name(&csr, san.node);
++	if (!res) res = mbedtls_x509write_csr_pem(&csr, pem, PEM_MAX,
++						  mbedtls_ctr_drbg_random, &r.drbg);
++	if (!res)
++		printf("%s", (char *)pem);
++	mbedtls_x509write_csr_free(&csr);
++	mbedtls_pk_free(&pk);
++	rng_free(&r);
++	free(pem);
++	return res;
++}
++
++int tls_print_status(void)
++{
++	mbedtls_x509_crt crt;
++	char buf[160], fp[100];
++	int res;
++
++	mbedtls_x509_crt_init(&crt);
++	if ((res = load_cert(&crt))) {
++		printf("No certificate (one is created on the next boot).\n");
++		mbedtls_x509_crt_free(&crt);
++		return res;
++	}
++	mbedtls_x509_dn_gets(buf, sizeof(buf), &crt.subject);
++	printf("Subject:     %s\n", buf);
++	mbedtls_x509_dn_gets(buf, sizeof(buf), &crt.issuer);
++	printf("Issuer:      %s\n", buf);
++	printf("Type:        %s\n",
++	       (crt.issuer_raw.len == crt.subject_raw.len &&
++		!memcmp(crt.issuer_raw.p, crt.subject_raw.p, crt.subject_raw.len)) ?
++	       "self-signed (made on this device or imported)" : "issued by a certificate authority");
++	printf("Valid:       %04d-%02d-%02d to %04d-%02d-%02d\n",
++	       crt.valid_from.year, crt.valid_from.mon, crt.valid_from.day,
++	       crt.valid_to.year, crt.valid_to.mon, crt.valid_to.day);
++	printf("SHA256:      %s\n", cert_fingerprint(&crt, fp, sizeof(fp)));
++	printf("Matches key: %s\n", tls_check_pair() == 0 ? "yes" : "NO");
++	mbedtls_x509_crt_free(&crt);
++	return 0;
++}
++
++#endif /* NETLINK_PPP */
+-- 
+2.43.0
+
