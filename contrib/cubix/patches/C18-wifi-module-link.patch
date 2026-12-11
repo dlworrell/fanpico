@@ -1,0 +1,1402 @@
+From 8b03eb15f05d9a0174447178c3b43845971febe8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 01:35:23 +0000
+Subject: [PATCH] CUBIX K80 C18: PPP link to an external Wi-Fi module
+
+The RP2350-Zero has no radio. This adds the first layer of remote
+management: an IP link over UART0 (GP28 TX, GP29 RX, 460800 baud) to an
+ESP32-class module, with lwIP as a PPP client. Only the 0400Z_K80 build
+enables it (NETLINK_PPP=1 from CMakeLists.txt).
+
+- netlink_ppp.c: dial, LCP echo dead-link detection, redial with a
+  1-30 s back-off. No hardware code, so the host test runs this file.
+- netlink_rp2.c: UART driver with IRQ-fed RX (8 KB) and TX (4 KB) rings,
+  lost bytes counted; lwIP sys_now/sys_jiffies.
+- lwipopts_netlink.h: IPv4/TCP/UDP/DNS over PPPoS, no auth (the UART is
+  inside the enclosure; TLS/SSH keys stay on the RP2350). PPP retry timer
+  cut from 6 s to 2 s: the default made link-loss detection take ~20 s
+  even with 1 s echoes, which the host test caught.
+- lwipopts.h: uses the netlink options only when NETLINK_PPP is set;
+  otherwise it expands to the same 773 macros as before.
+- SYS:NETLINK? reports state, addresses, ups, drops and ring overruns.
+- 0400Z_K80 pins: heartbeat reservation moves GP28 -> GP26; the GP26
+  12 V monitor is dropped (input eFuse PG on the ladder and the tachs
+  still show supply loss). pinmap_check checks the UART0 pair.
+
+Tests: contrib/cubix/netlink_test runs the real client against an
+independent lwIP PPP server in another process over a socketpair: link
+up, address, TCP echo, link loss, reconnect with a new address, back-off
+reset. 11/11 pass; three mutations each caught. run_tests.sh runs it
+last (skipped without lwIP). Full suite exits 0.
+
+Builds: 0400Z_K80 0 warnings, text 337,284 (+50,200). Stock 0804D text
+unchanged at 315,868 and all 148 shared objects identical in code to
+the unmodified-tree reference; 0804D_K80 unchanged at 322,044.
+
+Not run on hardware. HTTPS/SSH/MQTT onto the link is C19; the module
+firmware is C20.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J5U3mq5doTkYEitckSgG6K
+---
+ CMakeLists.txt                              |  18 ++
+ contrib/cubix/README.md                     |   6 +
+ contrib/cubix/docs/C18-Wi-Fi-Module-Link.md | 172 +++++++++++
+ contrib/cubix/netlink_test/arch/cc.h        |  10 +
+ contrib/cubix/netlink_test/build.sh         |  35 +++
+ contrib/cubix/netlink_test/lwipopts.h       |   7 +
+ contrib/cubix/netlink_test/netlink_host.c   | 311 ++++++++++++++++++++
+ contrib/cubix/pinmap_check.c                |  12 +-
+ contrib/cubix/run_tests.sh                  |   5 +
+ src/bi_decl.c                               |   4 +
+ src/boards/0400Z_K80.h                      |  24 +-
+ src/command.c                               |  32 ++
+ src/fanpico.c                               |   9 +
+ src/lwipopts.h                              |   6 +
+ src/lwipopts_netlink.h                      |  88 ++++++
+ src/netlink.h                               |  48 +++
+ src/netlink_port.h                          |  23 ++
+ src/netlink_ppp.c                           | 152 ++++++++++
+ src/netlink_rp2.c                           | 144 +++++++++
+ 19 files changed, 1100 insertions(+), 6 deletions(-)
+ create mode 100644 contrib/cubix/docs/C18-Wi-Fi-Module-Link.md
+ create mode 100644 contrib/cubix/netlink_test/arch/cc.h
+ create mode 100755 contrib/cubix/netlink_test/build.sh
+ create mode 100644 contrib/cubix/netlink_test/lwipopts.h
+ create mode 100644 contrib/cubix/netlink_test/netlink_host.c
+ create mode 100644 src/lwipopts_netlink.h
+ create mode 100644 src/netlink.h
+ create mode 100644 src/netlink_port.h
+ create mode 100644 src/netlink_ppp.c
+ create mode 100644 src/netlink_rp2.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2e52734..a580f56 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -248,6 +248,24 @@ if (PICO_CYW43_SUPPORTED) # set by PICO_BOARD=pico_w
+   endif()
+ endif()
+ 
++if (FANPICO_BOARD STREQUAL "0400Z_K80")
++  # CUBIX K80 (C18): PPP-over-UART link to an external Wi-Fi module
++  message("Enabling PPP link to the Wi-Fi module...")
++  target_compile_definitions(fanpico PRIVATE NETLINK_PPP=1)
++  target_sources(fanpico PRIVATE
++    src/netlink_ppp.c
++    src/netlink_rp2.c
++    )
++  target_link_libraries(fanpico PRIVATE
++    pico_lwip_core
++    pico_lwip_core4
++    pico_lwip_netif
++    pico_lwip_ppp
++    pico_lwip_arch
++    hardware_uart
++    )
++endif()
++
+ target_compile_options(fanpico PRIVATE -Wall)
+ #target_compile_options(fanpico PRIVATE -fno-strict-aliasing -fwrapv -fno-aggressive-loop-optimizations)
+ #target_compile_options(fanpico PRIVATE -fstack-protector-all)
+diff --git a/contrib/cubix/README.md b/contrib/cubix/README.md
+index 7bf8972..c04149d 100644
+--- a/contrib/cubix/README.md
++++ b/contrib/cubix/README.md
+@@ -23,6 +23,7 @@ is still required.
+ | C15 | Rev 5 parts list and the probe plan (one 1-Wire bus per card) | `bom/`, `docs/` |
+ | C16 | One 1-Wire bus per card on GP12-GP15: fixed slots, faults stay on their bus, `SYS:ONEWIRE:BUSES?` | `src/onewire_multi.c`, `docs/` |
+ | C17 | Rev 6: floating external 12 V supply instead of a USB isolator, input eFuse at about 7 A, eFuse fault budget | `efuse_budget.py`, `bom/`, `docs/` |
++| C18 | PPP link to an external Wi-Fi module on UART0 (GP28/GP29), `SYS:NETLINK?`; heartbeat reservation moves to GP26 | `src/netlink*`, `netlink_test/`, `docs/` |
+ 
+ ## Tests
+ 
+@@ -32,5 +33,10 @@ debounce/latch simulation of the real `src/fault_ladder.c`, a check of
+ the `0400Z_K80` pin map, and a four-bus simulation of the real
+ `src/onewire_multi.c`.
+ 
++`contrib/cubix/netlink_test/build.sh` runs the real `src/netlink_ppp.c`
++against an independent lwIP PPP server over a socketpair: link up, TCP
++echo, link loss, reconnect. It needs lwIP (`LWIP_DIR` or `PICO_SDK_PATH`)
++and is skipped without it; `run_tests.sh` calls it last.
++
+ `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
+ from datasheet values; it exits non-zero if a check fails.
+diff --git a/contrib/cubix/docs/C18-Wi-Fi-Module-Link.md b/contrib/cubix/docs/C18-Wi-Fi-Module-Link.md
+new file mode 100644
+index 0000000..6ab89d9
+--- /dev/null
++++ b/contrib/cubix/docs/C18-Wi-Fi-Module-Link.md
+@@ -0,0 +1,172 @@
++# C18: Wi-Fi module link (PPP over UART)
++
++CUBIX four-K80 cooling controller, iteration C18. Draft, 2026-12-11.
++**Not flashed or built into hardware.** SAFE-01 (the independent power
++cutoff) is still required and is not affected by anything here.
++
++## What this step does
++
++The RP2350-Zero has no radio. Earlier, the owner chose an external Wi-Fi
++module with monitoring over HTTPS and changes only over SSH with keys.
++C18 builds the first layer of that: an IP link between the RP2350 and the
++module over a serial line.
++
++```
++ browser / ssh / MQTT broker
++          |  (TLS or SSH, end to end)
++     Wi-Fi network
++          |
++   Wi-Fi module (ESP32 class)      <- C20: PPP server, NAT, port forwards
++          |  UART0, 460800 baud, PPP
++   RP2350-Zero (lwIP, PPP client)  <- C18: this step
++          |
++   HTTPS, SSH, MQTT-TLS servers    <- C19: moved onto this link
++```
++
++The TLS and SSH keys stay on the RP2350. The module only forwards
++encrypted traffic and never holds a key, so a compromised module cannot
++read or forge commands.
++
++## Pin changes (0400Z_K80)
++
++| Pin | C14 to C17 | C18 |
++|---|---|---|
++| GP26 | reserved: 12 V monitor (ADC0) | reserved: heartbeat to the cutoff |
++| GP28 | reserved: heartbeat | Wi-Fi module UART0 TX |
++| GP29 | spare | Wi-Fi module UART0 RX |
++
++- GP28/GP29 are the RP2350's UART0 TX/RX (function 2). `pinmap_check`
++  now checks this.
++- The separate 12 V monitor is dropped. Loss of the 12 V supply is still
++  seen in two ways: the input eFuse's PG flag on the fault ladder (C17),
++  and every tach reading zero.
++- **BOM note:** the Rev 6 PROT-04 note still lists "the GP26 12 V
++  divider". It is no longer needed. The next BOM revision drops it and adds
++  the Wi-Fi module row.
++- No flow-control pins are left on the header. The firmware copes with
++  that: see "Firmware" below.
++
++## Firmware
++
++New files:
++
++| File | What it does |
++|---|---|
++| `src/netlink_ppp.c` | PPP client: dials, tracks the link, redials with back-off. Has no hardware code, so the host test runs this exact file. |
++| `src/netlink_rp2.c` | UART0 driver with interrupt-fed receive and transmit rings; lwIP time hooks |
++| `src/netlink.h`, `src/netlink_port.h` | Interfaces |
++| `src/lwipopts_netlink.h` | lwIP options: IPv4, TCP, UDP, DNS, PPP over serial; no Ethernet, DHCP or PPP authentication |
++
++Changed files:
++- `CMakeLists.txt` sets `NETLINK_PPP=1` and links lwIP and PPP only for
++  `FANPICO_BOARD=0400Z_K80`.
++- `src/lwipopts.h` uses the netlink options when `NETLINK_PPP` is set. With
++  it unset, the file expands to exactly the same 773 macros as before.
++- `src/fanpico.c` starts the link in setup and polls it on every pass of
++  the core0 loop.
++- `src/command.c` adds `SYS:NETLINK?`.
++- `src/bi_decl.c` names GP28/GP29.
++- `src/boards/0400Z_K80.h` gets the pins and the baud rate.
++
++Behaviour:
++- **Dialling.** At boot the RP2350 starts dialling, and keeps redialling
++  until the module answers. After any failure it waits before trying
++  again. The wait starts at 1 s, doubles up to 30 s, and resets once the
++  link is up.
++- **Addresses.** The module assigns them during PPP negotiation (IPCP);
++  there is no DHCP.
++- **Dead-link detection.** The RP2350 sends an LCP echo every 5 s. After
++  3 unanswered echoes, plus two Terminate-Requests 2 s apart, it reports
++  the link down. That should take about 20–25 s. This figure is
++  calculated, not measured on hardware.
++- **Retry timer.** lwIP's PPP retry timer was cut from 6 s to 2 s. At the
++  default 6 s, the Terminate-Request phase alone took 12 s. The host test
++  caught this (see below).
++- **Lost bytes.** There is no flow control. The receive ring is 8 KB,
++  about 180 ms of traffic at 460800 baud, which covers a stall in the
++  core0 loop. Bytes lost to a full ring or a UART FIFO overrun are counted.
++  PPP throws away the damaged frame and TCP resends it. The transmit ring
++  is 4 KB; a frame that doesn't fit is dropped whole and counted.
++- **Speed.** At 460800 baud the link carries about 46 KB/s, plenty for
++  status pages and SSH.
++- **No PPP authentication.** The UART is a short wire inside the
++  enclosure. All remote access is protected end to end by TLS and SSH.
++
++### `SYS:NETLINK?`
++
++Reply format:
++
++```
++<state>,<local ip>,<peer ip>,<ups>,<drops>,<overruns>
++UP,10.42.0.2,10.42.0.1,1,0,0
++```
++
++- `state` is one of `CONNECTING`, `UP` or `WAIT` (waiting to redial); `OFF` means lwIP could not start.
++- `overruns` counts bytes or frames lost in the UART rings.
++
++## Tests
++
++### Host test: `contrib/cubix/netlink_test/`
++
++The real `src/netlink_ppp.c` runs as the client. An independent lwIP
++instance in a separate process acts as the PPP server, standing in for
++the module. A socketpair plays the serial wire. The Linux kernel in this
++build container has no PPP support, so `pppd` could not be used.
++
++| # | Check | Result |
++|---|---|---|
++| 1 | No module: client keeps trying, no crash | ok |
++| 2 | Module 1 arrives (3 s of the client's dialling already queued on the wire): link comes up | ok |
++| 3 | Address 10.42.0.2 assigned by the module | ok |
++| 4 | Module opens TCP to the client's port 7: echo verified across PPP | ok |
++| 5 | Module 1 dies: link loss detected (1 s echoes in the test) | ok |
++| 6 | Drop counted | ok |
++| 7 | Module 2 arrives: link comes up again by itself | ok |
++| 8 | New address 10.42.0.3 | ok |
++| 9 | Back-off reset once the link is up | ok |
++| 10 | TCP echo verified again | ok |
++| 11 | Link came up exactly twice | ok |
++
++**What the test found.** The first run failed check 5. lwIP's default
++6 s retry timer made link-loss detection take about 20 s even with 1 s
++echoes. Cutting the timer to 2 s fixed it, and the same cut applies on
++the hardware.
++
++**Mutation checks.** Each change to the client was made by hand, then
++restored:
++
++| Mutation | Failures |
++|---|---|
++| Never redial | 5 (module 2 never connects) |
++| Back-off never resets | 1 (check 9, added after this mutation first survived) |
++| Drops not counted | 1 |
++
++`run_tests.sh` now runs this test after the others. It needs lwIP from
++`LWIP_DIR` or `PICO_SDK_PATH`, skips if neither is set, and takes about a
++minute. Full suite result: exit code 0, every section passed.
++
++### Firmware builds
++
++| Build | Result |
++|---|---|
++| `0400Z_K80` (RP2350-Zero) | 0 warnings. Text 287,084 → 337,284 bytes (+50 KB lwIP and PPP); bss 32,600 → 90,800 bytes. picotool lists GP28/GP29 as the Wi-Fi link UART. UF2 SHA-256 `0005185f…68fc9790`. |
++| `0804D` stock (Pico 2) | Text 315,868 bytes, unchanged. All 148 shared object files have identical code to the unmodified-tree reference. The linked image differs only in the build date and the order of linker veneers. |
++| `0804D_K80` (Pico 2) | Text 322,044 bytes, unchanged. |
++
++## Not done yet
++
++- **No hardware.** Nothing has run on an RP2350 or with a real module. The
++  UART driver (interrupt rings, FIFO handling) is only compile-checked;
++  the host test replaces it with a socketpair.
++- **C19.** Move HTTPS, SSH and MQTT-TLS onto this link with the agreed
++  policy:
++  - HTTPS only;
++  - SSH with public keys only, no password login;
++  - Telnet never started;
++  - MQTT remote commands forced off.
++- **C20.** Wi-Fi module firmware: PPP server, NAT, and forwards for the
++  HTTPS, SSH and MQTT ports only. The baud rate must match.
++- **BOM.** Add the module row; drop the GP26 divider.
++- **Still open from before:** C06, C07, the heartbeat on GP26, fan
++  start-up current (sets the ITIMER cap), the reverse-polarity part, the
++  actual supply choice and float check, and the carrier schematic.
+diff --git a/contrib/cubix/netlink_test/arch/cc.h b/contrib/cubix/netlink_test/arch/cc.h
+new file mode 100644
+index 0000000..ada239e
+--- /dev/null
++++ b/contrib/cubix/netlink_test/arch/cc.h
+@@ -0,0 +1,10 @@
++/* Minimal lwIP arch header for the C18 host test (Linux). */
++#ifndef NETLINK_TEST_ARCH_CC_H
++#define NETLINK_TEST_ARCH_CC_H
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdint.h>
++#define LWIP_PLATFORM_DIAG(x)   do { printf x; } while (0)
++#define LWIP_PLATFORM_ASSERT(x) do { fprintf(stderr, "lwIP assert: %s (%s:%d)\n", x, __FILE__, __LINE__); abort(); } while (0)
++#define LWIP_RAND()             ((u32_t)rand())
++#endif
+diff --git a/contrib/cubix/netlink_test/build.sh b/contrib/cubix/netlink_test/build.sh
+new file mode 100755
+index 0000000..c7e2e32
+--- /dev/null
++++ b/contrib/cubix/netlink_test/build.sh
+@@ -0,0 +1,35 @@
++#!/bin/sh
++# build.sh - build and run the C18 netlink host test.
++# SPDX-License-Identifier: GPL-3.0-or-later
++# Needs lwIP: set LWIP_DIR, or PICO_SDK_PATH with lib/lwip checked out.
++# Optional: NETLINK_TEST_OUT=<dir> keeps the build there, NETLINK_TEST_NORUN=1
++# builds without running, NETLINK_TEST_CFLAGS adds flags (for example
++# "-DLWIP_DEBUG -DPPP_DEBUG=0x80" for PPP traces).
++set -e
++here=$(cd "$(dirname "$0")" && pwd)
++src=$here/../../../src
++LWIP_DIR=${LWIP_DIR:-${PICO_SDK_PATH:+$PICO_SDK_PATH/lib/lwip}}
++if [ -z "$LWIP_DIR" ] || [ ! -f "$LWIP_DIR/src/core/init.c" ]; then
++	echo "netlink test skipped: lwIP not found (set LWIP_DIR or PICO_SDK_PATH)"
++	exit 0
++fi
++CC=${CC:-cc}
++if [ -n "$NETLINK_TEST_OUT" ]; then
++	work=$NETLINK_TEST_OUT; mkdir -p "$work"
++else
++	work=$(mktemp -d)
++	trap 'rm -rf "$work"' EXIT
++fi
++inc="-I$here -I$src -I$LWIP_DIR/src/include"
++defs="-DNETLINK_HOST_TEST -DNETLINK_LCP_ECHO_S=1 ${NETLINK_TEST_CFLAGS:-}"
++objs=""
++for f in "$LWIP_DIR"/src/core/*.c "$LWIP_DIR"/src/core/ipv4/*.c \
++         "$LWIP_DIR"/src/netif/ppp/*.c "$LWIP_DIR"/src/netif/ppp/polarssl/*.c; do
++	o=$work/$(echo "$f" | tr '/' '_').o
++	$CC -std=gnu11 -O1 -w $defs $inc -c "$f" -o "$o"
++	objs="$objs $o"
++done
++$CC -std=gnu11 -O1 -Wall -Wextra -Werror $defs $inc -c "$src/netlink_ppp.c" -o "$work/netlink_ppp.o"
++$CC -std=gnu11 -O1 -Wall -Wextra -Werror $defs $inc -c "$here/netlink_host.c" -o "$work/netlink_host.o"
++$CC -o "$work/netlink_host" "$work/netlink_host.o" "$work/netlink_ppp.o" $objs
++[ -n "$NETLINK_TEST_NORUN" ] || "$work/netlink_host"
+diff --git a/contrib/cubix/netlink_test/lwipopts.h b/contrib/cubix/netlink_test/lwipopts.h
+new file mode 100644
+index 0000000..0a8928f
+--- /dev/null
++++ b/contrib/cubix/netlink_test/lwipopts.h
+@@ -0,0 +1,7 @@
++/* lwIP options for the C18 host test: the firmware's netlink options,
++   plus PPP server support for the test's stand-in Wi-Fi module. */
++#ifndef LWIPOPTS_H
++#define LWIPOPTS_H
++#define PPP_SERVER 1
++#include "lwipopts_netlink.h"
++#endif
+diff --git a/contrib/cubix/netlink_test/netlink_host.c b/contrib/cubix/netlink_test/netlink_host.c
+new file mode 100644
+index 0000000..0b4a329
+--- /dev/null
++++ b/contrib/cubix/netlink_test/netlink_host.c
+@@ -0,0 +1,311 @@
++/* netlink_host.c - host test of src/netlink_ppp.c (CUBIX K80, C18)
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   The parent process runs the real netlink_ppp.c as the PPP client, with a
++   small TCP echo service on port 7. A forked child runs a second,
++   independent lwIP instance as the PPP server: a stand-in for the Wi-Fi
++   module's bridge firmware. A socketpair plays the serial wire. The child
++   connects to the client's port 7 over the PPP link and checks the echo.
++
++   Steps: start with no module (junk piles up on the wire), module 1 comes
++   up and echoes, module 1 dies (link loss must be detected), module 2
++   arrives with a different address (client must reconnect and echo again).
++
++   Built and run by build.sh.
++*/
++
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "lwip/init.h"
++#include "lwip/tcp.h"
++#include "lwip/timeouts.h"
++#include "netif/ppp/pppos.h"
++
++#include "netlink.h"
++#include "netlink_port.h"
++
++static int wire_fd = -1;      /* parent's end */
++static int module_fd = -1;    /* the module's end, inherited by each child */
++static int failures = 0;
++
++/* ---- time and port, shared by both roles ---- */
++u32_t sys_now(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (u32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
++}
++
++u32_t sys_jiffies(void) { return sys_now(); }
++
++void netlink_port_init(void) {}
++int netlink_port_read(uint8_t *buf, int len)
++{
++	ssize_t n = read(wire_fd, buf, len);
++	return n > 0 ? (int)n : 0;
++}
++void netlink_port_write(const uint8_t *buf, int len)
++{
++	ssize_t r = write(wire_fd, buf, len);   /* dropped if nobody listens */
++	(void)r;
++}
++uint32_t netlink_port_overruns(void) { return 0; }
++
++static void check(const char *what, int ok)
++{
++	printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
++	fflush(stdout);
++	if (!ok)
++		failures++;
++}
++
++/* ---- child: the stand-in Wi-Fi module (PPP server) ---- */
++static const char probe_msg[] = "CUBIX-NETLINK-ECHO-TEST";
++static ppp_pcb *srv_ppp;
++static struct netif srv_netif;
++static int srv_result = -1;
++static char srv_rx[64];
++static size_t srv_rx_len = 0;
++static ip4_addr_t client_addr;
++
++static u32_t srv_out(ppp_pcb *pcb, const void *data, u32_t len, void *ctx)
++{
++	(void)pcb; (void)ctx;
++	ssize_t r = write(module_fd, data, len);
++	(void)r;
++	return len;
++}
++
++static err_t srv_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
++{
++	(void)arg; (void)err;
++	if (!p)
++		return ERR_OK;
++	size_t n = pbuf_copy_partial(p, srv_rx + srv_rx_len,
++				     sizeof(srv_rx) - 1 - srv_rx_len, 0);
++	srv_rx_len += n;
++	tcp_recved(tpcb, p->tot_len);
++	pbuf_free(p);
++	if (srv_rx_len >= strlen(probe_msg))
++		srv_result = (memcmp(srv_rx, probe_msg, strlen(probe_msg)) == 0) ? 0 : 2;
++	return ERR_OK;
++}
++
++static err_t srv_connected(void *arg, struct tcp_pcb *tpcb, err_t err)
++{
++	(void)arg;
++	if (err != ERR_OK)
++		return err;
++	tcp_recv(tpcb, srv_recv);
++	tcp_write(tpcb, probe_msg, strlen(probe_msg), TCP_WRITE_FLAG_COPY);
++	tcp_output(tpcb);
++	return ERR_OK;
++}
++
++static void srv_status(ppp_pcb *pcb, int err, void *ctx)
++{
++	(void)pcb; (void)ctx;
++	if (err == PPPERR_NONE) {
++		struct tcp_pcb *t = tcp_new();
++		ip_addr_t dst;
++		ip_addr_copy_from_ip4(dst, client_addr);
++		tcp_connect(t, &dst, 7, srv_connected);
++	}
++}
++
++static int module_main(const char *client_ip, int seconds)
++{
++	ip4_addr_t ours;
++
++	lwip_init();
++	ip4addr_aton("10.42.0.1", &ours);
++	ip4addr_aton(client_ip, &client_addr);
++	srv_ppp = pppos_create(&srv_netif, srv_out, srv_status, NULL);
++	ppp_set_ipcp_ouraddr(srv_ppp, &ours);
++	ppp_set_ipcp_hisaddr(srv_ppp, &client_addr);
++	ppp_listen(srv_ppp);
++
++	u32_t until = sys_now() + (u32_t)seconds * 1000;
++	uint8_t buf[256];
++	while (srv_result < 0 && (int32_t)(sys_now() - until) < 0) {
++		ssize_t n = read(module_fd, buf, sizeof(buf));
++		if (n > 0)
++			pppos_input(srv_ppp, buf, (int)n);
++		sys_check_timeouts();
++		usleep(1000);
++	}
++	return srv_result < 0 ? 1 : srv_result;   /* 0 = echo verified */
++}
++
++/* Modules must start from a clean, never-initialised lwIP, so they are
++   forked by a launcher process that is itself forked before the parent
++   touches lwIP. The parent asks for a module with one byte on ctl_w
++   ('2' or '3', the last octet of the address to assign); the launcher
++   writes back the module's exit code (0 = echo verified) on res_r. */
++static int ctl_w = -1, res_r = -1;
++
++static void launcher(int ctl_r, int res_w)
++{
++	char c;
++	while (read(ctl_r, &c, 1) == 1) {
++		char ip[16];
++		int st = 0;
++		snprintf(ip, sizeof(ip), "10.42.0.%c", c);
++		pid_t pid = fork();
++		if (pid == 0)
++			_exit(module_main(ip, 40));
++		waitpid(pid, &st, 0);
++		char r = WIFEXITED(st) ? (char)WEXITSTATUS(st) : 99;
++		if (write(res_w, &r, 1) != 1)
++			break;
++	}
++	_exit(0);
++}
++
++static void start_module(char last_octet)
++{
++	if (write(ctl_w, &last_octet, 1) != 1)
++		failures++;
++}
++
++/* Module result, or -1 if it has not finished yet. */
++static int module_result(void)
++{
++	char r;
++	return read(res_r, &r, 1) == 1 ? r : -1;
++}
++
++/* ---- parent: the RP2350 side, echo service on port 7 ---- */
++static err_t echo_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
++{
++	(void)arg; (void)err;
++	if (!p) {
++		tcp_close(tpcb);
++		return ERR_OK;
++	}
++	for (struct pbuf *q = p; q; q = q->next)
++		tcp_write(tpcb, q->payload, q->len, TCP_WRITE_FLAG_COPY);
++	tcp_output(tpcb);
++	tcp_recved(tpcb, p->tot_len);
++	pbuf_free(p);
++	return ERR_OK;
++}
++
++static err_t echo_accept(void *arg, struct tcp_pcb *newpcb, err_t err)
++{
++	(void)arg;
++	if (err != ERR_OK || !newpcb)
++		return ERR_VAL;
++	tcp_recv(newpcb, echo_recv);
++	return ERR_OK;
++}
++
++static void echo_listen(void)
++{
++	struct tcp_pcb *l = tcp_new();
++	tcp_bind(l, IP_ANY_TYPE, 7);
++	l = tcp_listen(l);
++	tcp_accept(l, echo_accept);
++}
++
++/* Poll the client until cond() holds or the time runs out; returns 1 if
++   cond() held. With want_module set, cond is "the module finished" and its
++   result is stored there. */
++static int poll_until(int (*cond)(void), int seconds, int *want_module)
++{
++	u32_t until = sys_now() + (u32_t)seconds * 1000;
++	while ((int32_t)(sys_now() - until) < 0) {
++		netlink_poll();
++		if (want_module) {
++			int r = module_result();
++			if (r >= 0) {
++				*want_module = r;
++				return 1;
++			}
++		}
++		if (cond && cond())
++			return 1;
++		usleep(1000);
++	}
++	return 0;
++}
++
++static struct netlink_status cur(void) { struct netlink_status s; netlink_get_status(&s); return s; }
++static int is_up(void) { return cur().state == NETLINK_UP; }
++static int is_not_up(void) { return cur().state != NETLINK_UP; }
++
++int main(void)
++{
++	int sv[2], ctl[2], res[2], st;
++	ip4_addr_t want;
++
++	setvbuf(stdout, NULL, _IONBF, 0);
++	signal(SIGPIPE, SIG_IGN);
++	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 || pipe(ctl) != 0 || pipe(res) != 0)
++		return 2;
++	wire_fd = sv[0];
++	module_fd = sv[1];      /* parent keeps this open so the wire never "breaks" */
++	fcntl(wire_fd, F_SETFL, O_NONBLOCK);
++	fcntl(module_fd, F_SETFL, O_NONBLOCK);
++
++	pid_t lp = fork();      /* before any lwIP state exists */
++	if (lp == 0) {
++		close(wire_fd);
++		close(ctl[1]);
++		close(res[0]);
++		launcher(ctl[0], res[1]);
++	}
++	close(ctl[0]);
++	close(res[1]);
++	ctl_w = ctl[1];
++	res_r = res[0];
++	fcntl(res_r, F_SETFL, O_NONBLOCK);
++
++	netlink_init();
++	echo_listen();
++
++	/* 1. no module yet: the client keeps dialling, nothing crashes */
++	poll_until(NULL, 3, NULL);
++	check("no module: client not up, still trying",
++	      cur().state != NETLINK_UP && cur().state != NETLINK_OFF);
++
++	/* 2. module 1 arrives (with 3 s of the client's dialling queued as junk) */
++	start_module('2');
++	check("module 1: link comes up", poll_until(is_up, 30, NULL));
++	ip4addr_aton("10.42.0.2", &want);
++	check("module 1: address 10.42.0.2 assigned by the module",
++	      cur().local_ip == ip4_addr_get_u32(&want));
++	st = -1;
++	poll_until(NULL, 45, &st);
++	check("module 1: TCP echo across the PPP link verified", st == 0);
++
++	/* 3. module 1 is gone: LCP echoes go unanswered, link must drop */
++	check("module 1 gone: link loss detected", poll_until(is_not_up, 15, NULL));
++	check("drop counted", cur().drops >= 1);
++
++	/* 4. module 2 with a new address: client reconnects by itself */
++	start_module('3');
++	check("module 2: link comes up again", poll_until(is_up, 45, NULL));
++	ip4addr_aton("10.42.0.3", &want);
++	check("module 2: new address 10.42.0.3", cur().local_ip == ip4_addr_get_u32(&want));
++	check("retry back-off reset once the link is up", cur().retry_ms == NETLINK_RETRY_MIN_MS);
++	st = -1;
++	poll_until(NULL, 45, &st);
++	check("module 2: TCP echo verified again", st == 0);
++	check("link came up twice", cur().ups == 2);
++
++	close(ctl_w);           /* launcher exits */
++	waitpid(lp, NULL, 0);
++	printf("%s (%d failure%s)\n", failures ? "FAILED" : "all passed",
++	       failures, failures == 1 ? "" : "s");
++	return failures ? 1 : 0;
++}
+diff --git a/contrib/cubix/pinmap_check.c b/contrib/cubix/pinmap_check.c
+index 67bac8e..64a8d07 100644
+--- a/contrib/cubix/pinmap_check.c
++++ b/contrib/cubix/pinmap_check.c
+@@ -35,8 +35,9 @@ int main(void)
+ 		{ ONEWIRE_PIN, "1-Wire bus 1" }, { ONEWIRE_PIN2, "1-Wire bus 2" },
+ 		{ ONEWIRE_PIN3, "1-Wire bus 3" }, { ONEWIRE_PIN4, "1-Wire bus 4" },
+ 		{ FAULT_LADDER_PIN, "fault ladder" },
+-		/* reserved for later iterations */
+-		{ 26, "reserved 12 V monitor" }, { 28, "reserved heartbeat out" },
++		{ NETLINK_TX_PIN, "Wi-Fi link TX" }, { NETLINK_RX_PIN, "Wi-Fi link RX" },
++		/* reserved for a later iteration */
++		{ HEARTBEAT_PIN_RESERVED, "reserved heartbeat out" },
+ 	};
+ 	int n = sizeof(used) / sizeof(used[0]);
+ 
+@@ -68,6 +69,13 @@ int main(void)
+ 	if (FAULT_LADDER_PIN - 26 != FAULT_LADDER_ADC)
+ 		fail("fault ladder pin and ADC channel disagree", FAULT_LADDER_PIN);
+ 
++	/* C18: the Wi-Fi link uses UART0 (function 2). On the RP2350, UART0 TX
++	 * is on GP0/12/16/28 and RX on GP1/13/17/29. */
++	if (NETLINK_UART != 0 ||
++	    !(NETLINK_TX_PIN == 0 || NETLINK_TX_PIN == 12 || NETLINK_TX_PIN == 16 || NETLINK_TX_PIN == 28) ||
++	    !(NETLINK_RX_PIN == 1 || NETLINK_RX_PIN == 13 || NETLINK_RX_PIN == 17 || NETLINK_RX_PIN == 29))
++		fail("Wi-Fi link pins are not a UART0 TX/RX pair", NETLINK_TX_PIN);
++
+ 	if (ONEWIRE_BUS_COUNT != 4) {
+ 		printf("FAIL  expected one 1-Wire bus per card (4)\n");
+ 		failures++;
+diff --git a/contrib/cubix/run_tests.sh b/contrib/cubix/run_tests.sh
+index bc3a527..17829ca 100755
+--- a/contrib/cubix/run_tests.sh
++++ b/contrib/cubix/run_tests.sh
+@@ -9,6 +9,9 @@
+ # 4. onewire_sim:       the real src/onewire_multi.c (one bus per card) on
+ #    four simulated buses, compiled beside stubs_onewire/.
+ # 5. efuse_budget.py:   eFuse fault budget (skipped if python3 is missing).
++# 6. netlink_test:      the real src/netlink_ppp.c against an independent lwIP
++#    PPP server over a socketpair (needs lwIP: LWIP_DIR or PICO_SDK_PATH,
++#    skipped otherwise; takes about a minute).
+ set -e
+ here=$(cd "$(dirname "$0")" && pwd)
+ src=$here/../../src
+@@ -41,3 +44,5 @@ if command -v python3 >/dev/null 2>&1; then
+ else
+ 	echo "efuse_budget.py skipped: python3 not found"
+ fi
++
++"$here/netlink_test/build.sh"
+diff --git a/src/bi_decl.c b/src/bi_decl.c
+index e30852b..521ef67 100644
+--- a/src/bi_decl.c
++++ b/src/bi_decl.c
+@@ -157,6 +157,10 @@ void set_binary_info(struct fanpico_fw_settings *settings)
+ #if FAULT_LADDER_SUPPORT
+ 	bi_decl(bi_1pin_with_name(FAULT_LADDER_PIN, "eFuse fault ladder (analog input)"));
+ #endif
++#if NETLINK_PPP
++	bi_decl(bi_1pin_with_name(NETLINK_TX_PIN, "Wi-Fi module link UART TX"));
++	bi_decl(bi_1pin_with_name(NETLINK_RX_PIN, "Wi-Fi module link UART RX"));
++#endif
+ #if CUBIX_K80_PROFILE && LCD_DISPLAY && !SPI_SHARED
+ 	bi_decl(bi_1pin_with_name(SCK_PIN, "LCD SCK (SPI0)"));
+ 	bi_decl(bi_1pin_with_name(MOSI_PIN, "LCD MOSI (SPI0)"));
+diff --git a/src/boards/0400Z_K80.h b/src/boards/0400Z_K80.h
+index e3f198d..8baf6e3 100644
+--- a/src/boards/0400Z_K80.h
++++ b/src/boards/0400Z_K80.h
+@@ -16,10 +16,10 @@
+      GP5  Fan2 tach              GP13  1-Wire bus 2, card K80-2 (slots 3-4)
+      GP6  LCD SCK   (SPI0)       GP14  1-Wire bus 3, card K80-3 (slots 5-6)
+      GP7  LCD MOSI  (SPI0)       GP15  1-Wire bus 4, card K80-4 (slots 7-8)
+-     GP26 reserved: 12 V fan-supply monitor (ADC0)
++     GP26 reserved: heartbeat output to the independent cutoff
+      GP27 eFuse fault ladder (ADC1, C13)
+-     GP28 reserved: heartbeat output to the independent cutoff
+-     GP29 spare (ADC3)
++     GP28 Wi-Fi module UART0 TX (C18)
++     GP29 Wi-Fi module UART0 RX (C18)
+      GP16 on-board WS2812 (not driven yet)
+ 
+    The LCD must use SPI0: libs/bb_spi_lcd-lib hard-codes spi0, and on the
+@@ -27,7 +27,12 @@
+ 
+    Reserved pins are left unconfigured, so they stay inputs with the
+    RP2350's default pull-down. A heartbeat input on the cutoff therefore
+-   sees a steady low ("no permission") until firmware drives GP28.
++   sees a steady low ("no permission") until firmware drives GP26.
++
++   C18 changes from C14: GP28/GP29 now carry the Wi-Fi module link; the
++   heartbeat moves from GP28 to GP26; the dedicated 12 V monitor on GP26
++   is dropped. Loss of the 12 V supply is still seen, by the input eFuse
++   PG flag on the fault ladder (C17) and by every tach reading zero.
+ */
+ 
+ 
+@@ -151,3 +156,14 @@
+ /* LCD only. OLED_DISPLAY and TTL_SERIAL are deliberately left undefined:
+  * display_oled.c and the serial setup test them with #ifdef / #if. */
+ #define LCD_DISPLAY 1
++
++/* CUBIX K80 (C18): PPP link to an external Wi-Fi module on UART0.
++ * Enabled by NETLINK_PPP=1, which CMakeLists.txt sets for this board.
++ * GP28/GP29 are UART0 TX/RX (function 2). 460800 baud leaves an 8 KB RX
++ * ring about 180 ms of slack if the core0 loop stalls. The module must use
++ * the same rate. */
++#define NETLINK_UART      0
++#define NETLINK_TX_PIN    28
++#define NETLINK_RX_PIN    29
++#define NETLINK_BAUD      460800
++#define HEARTBEAT_PIN_RESERVED 26
+diff --git a/src/command.c b/src/command.c
+index e193adf..6724d99 100644
+--- a/src/command.c
++++ b/src/command.c
+@@ -37,6 +37,11 @@
+ #include "cJSON.h"
+ #include "b64/ccommon.h"
+ #include "fanpico.h"
++#if NETLINK_PPP
++#include "lwip/ip4_addr.h"
++#include "netlink.h"
++#include "netlink_port.h"
++#endif
+ #include "command_util.h"
+ #include "pico_sensor_lib.h"
+ #include "lfs.h"
+@@ -3082,6 +3087,30 @@ static int cmd_onewire_buses(const char *cmd, const char *args, int query, struc
+ }
+ #endif
+ 
++#if NETLINK_PPP
++/* SYStem:NETLINK?  ->  <state>,<local ip>,<peer ip>,<ups>,<drops>,<overruns>
++ * e.g. "UP,10.42.0.2,10.42.0.1,1,0,0". <overruns> counts bytes or frames
++ * lost in the UART rings. */
++static int cmd_netlink(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
++{
++	struct netlink_status st;
++	ip4_addr_t a;
++	char local[16], peer[16];
++
++	if (!query)
++		return 1;
++	netlink_get_status(&st);
++	ip4_addr_set_u32(&a, st.local_ip);
++	ip4addr_ntoa_r(&a, local, sizeof(local));
++	ip4_addr_set_u32(&a, st.peer_ip);
++	ip4addr_ntoa_r(&a, peer, sizeof(peer));
++	printf("%s,%s,%s,%lu,%lu,%lu\n", netlink_state_str(st.state), local, peer,
++		(unsigned long)st.ups, (unsigned long)st.drops,
++		(unsigned long)netlink_port_overruns());
++	return 0;
++}
++#endif
++
+ #if ONEWIRE_SUPPORT
+ const struct cmd_t onewire_commands[] = {
+ #if ONEWIRE_BUS_COUNT > 1
+@@ -3111,6 +3140,9 @@ const struct cmd_t system_commands[] = {
+ 	{ "MEMTEST",   7, NULL,              cmd_memtest },
+ 	{ "MEMory",    3, NULL,              cmd_memory },
+ 	{ "NAME",      4, NULL,              cmd_name },
++#if NETLINK_PPP
++	{ "NETLINK",   4, NULL,              cmd_netlink },
++#endif
+ #if ONEWIRE_SUPPORT
+ 	{ "ONEWIRE",   7, onewire_commands,  cmd_onewire },
+ #endif
+diff --git a/src/fanpico.c b/src/fanpico.c
+index 5ad55c1..9550b9c 100644
+--- a/src/fanpico.c
++++ b/src/fanpico.c
+@@ -40,6 +40,9 @@
+ #include "hardware/vreg.h"
+ 
+ #include "fanpico.h"
++#if NETLINK_PPP
++#include "netlink.h"
++#endif
+ #include "command_util.h"
+ #include "util_rp2.h"
+ #include "psram.h"
+@@ -263,6 +266,9 @@ static void setup()
+ #if FAULT_LADDER_SUPPORT
+ 	fault_ladder_init();
+ #endif
++#if NETLINK_PPP
++	netlink_init();
++#endif
+ 
+ 	/* Setup GPIO pins... */
+ 	log_msg(LOG_NOTICE, "Initialize GPIO...");
+@@ -578,6 +584,9 @@ int main()
+ 		if (time_passed(&t_network, 1)) {
+ 			network_poll();
+ 		}
++#if NETLINK_PPP
++		netlink_poll();
++#endif
+ 		if (time_passed(&t_ram, 1000)) {
+ 			log_msg(LOG_DEBUG, "update persistent mem start");
+ 			update_persistent_memory();
+diff --git a/src/lwipopts.h b/src/lwipopts.h
+index b2edee7..685a5dc 100644
+--- a/src/lwipopts.h
++++ b/src/lwipopts.h
+@@ -1,6 +1,11 @@
+ #ifndef _LWIPOPTS_H
+ #define _LWIPOPTS_H
+ 
++#if NETLINK_PPP
++/* CUBIX K80 (C18): lwIP over the PPP link to an external Wi-Fi module */
++#include "lwipopts_netlink.h"
++#else
++
+ #include <stdint.h>
+ #include "fanpico-compile.h"
+ 
+@@ -147,4 +152,5 @@ void pico_set_system_time(long int sec);
+ #define ALTCP_MBEDTLS_LIB_DEBUG     LWIP_DBG_ON
+ #define TIMERS_DEBUG                LWIP_DBG_OFF
+ 
++#endif /* NETLINK_PPP */
+ #endif /* __LWIPOPTS_H__ */
+diff --git a/src/lwipopts_netlink.h b/src/lwipopts_netlink.h
+new file mode 100644
+index 0000000..7bb9634
+--- /dev/null
++++ b/src/lwipopts_netlink.h
+@@ -0,0 +1,88 @@
++/* lwipopts_netlink.h
++   CUBIX K80 (C18): lwIP options for the PPP-over-UART link to the Wi-Fi
++   module. Included by lwipopts.h when NETLINK_PPP is set (0400Z_K80), and
++   by the host test.
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Deliberately small: IPv4 only, no Ethernet/ARP/DHCP (PPP's IPCP assigns
++   the address), no PPP authentication (the link is a wire inside the
++   enclosure). C19 adds the HTTPS/SSH/MQTT options when those services move
++   onto this link.
++*/
++
++#ifndef LWIPOPTS_NETLINK_H
++#define LWIPOPTS_NETLINK_H
++
++#define NO_SYS                      1
++#define LWIP_SOCKET                 0
++#define LWIP_NETCONN                0
++#define SYS_LIGHTWEIGHT_PROT        0
++
++#define MEM_LIBC_MALLOC             0
++#define MEM_ALIGNMENT               4
++#define MEM_SIZE                    16384
++#define MEMP_NUM_TCP_PCB            8
++#define MEMP_NUM_TCP_PCB_LISTEN     4
++#define MEMP_NUM_TCP_SEG            32
++#define MEMP_NUM_UDP_PCB            4
++#define MEMP_NUM_SYS_TIMEOUT        (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 4)
++#define PBUF_POOL_SIZE              16
++
++#define LWIP_IPV4                   1
++#define LWIP_IPV6                   0
++#define LWIP_ARP                    0
++#define LWIP_ETHERNET               0
++#define LWIP_DHCP                   0
++#define LWIP_ICMP                   1
++#define LWIP_RAW                    0
++#define LWIP_TCP                    1
++#define LWIP_UDP                    1
++#define LWIP_DNS                    1
++#define LWIP_TCP_KEEPALIVE          1
++
++#define TCP_MSS                     1460
++#define TCP_WND                     (4 * TCP_MSS)
++#define TCP_SND_BUF                 (4 * TCP_MSS)
++#define TCP_SND_QUEUELEN            ((4 * (TCP_SND_BUF) + (TCP_MSS - 1)) / (TCP_MSS))
++
++#define LWIP_NETIF_STATUS_CALLBACK  1
++#define LWIP_NETIF_LINK_CALLBACK    1
++#define LWIP_CHKSUM_ALGORITHM       3
++#define LWIP_STATS                  0
++
++/* PPP over serial, client side */
++#define PPP_SUPPORT                 1
++#define PPPOS_SUPPORT               1
++#define PPP_IPV4_SUPPORT            1
++#define PPP_IPV6_SUPPORT            0
++#define PAP_SUPPORT                 0
++#define CHAP_SUPPORT                0
++#define MSCHAP_SUPPORT              0
++#define EAP_SUPPORT                 0
++#define CCP_SUPPORT                 0
++#define MPPE_SUPPORT                0
++#define VJ_SUPPORT                  0
++#define PPP_NOTIFY_PHASE            0
++#ifndef PPP_SERVER
++#define PPP_SERVER                  0   /* the host test's peer sets 1 */
++#endif
++
++/* Dead-link detection: an LCP echo every NETLINK_LCP_ECHO_S seconds,
++ * link declared dead after LCP_MAXECHOFAILS unanswered echoes. */
++#ifndef NETLINK_LCP_ECHO_S
++#define NETLINK_LCP_ECHO_S          5
++#endif
++#define LCP_ECHOINTERVAL            NETLINK_LCP_ECHO_S
++#define LCP_MAXECHOFAILS            3
++
++/* PPP negotiation timers. lwIP's default retry timer is 6 s, which suits
++ * modems; the module is a few centimetres of UART away, so 2 s is ample.
++ * It also bounds the tail of link-loss detection: after the last missed
++ * echo, lwIP sends FSM_DEFMAXTERMREQS Terminate-Requests one timer apart
++ * before reporting the link dead (2 x 6 s = 12 s by default, 4 s here).
++ * Worst-case detection: 3 x NETLINK_LCP_ECHO_S + 4 s, about 20 s. */
++#define FSM_DEFTIMEOUT              2
++#define FSM_DEFMAXTERMREQS          2
++
++#endif /* LWIPOPTS_NETLINK_H */
+diff --git a/src/netlink.h b/src/netlink.h
+new file mode 100644
+index 0000000..a0ab57e
+--- /dev/null
++++ b/src/netlink.h
+@@ -0,0 +1,48 @@
++/* netlink.h
++   CUBIX K80 (C18): IP link to an external Wi-Fi module over a UART (PPP).
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   The RP2350 runs lwIP and is the PPP client. The Wi-Fi module (an ESP32
++   running the bridge firmware, C20) is the PPP server and routes between
++   the PPP link and Wi-Fi. TLS and SSH keys stay on the RP2350; the module
++   only ever forwards encrypted traffic (C19 moves HTTPS/SSH onto this link).
++*/
++
++#ifndef FANPICO_NETLINK_H
++#define FANPICO_NETLINK_H 1
++
++#include <stdint.h>
++#include <stdbool.h>
++
++enum netlink_state {
++	NETLINK_OFF = 0,     /* not started */
++	NETLINK_CONNECTING,  /* PPP negotiating */
++	NETLINK_UP,          /* IP address assigned by the module */
++	NETLINK_WAIT,        /* link lost or refused; retrying after a back-off */
++};
++
++struct netlink_status {
++	enum netlink_state state;
++	uint32_t local_ip;   /* network byte order, 0 when not up */
++	uint32_t peer_ip;
++	uint32_t ups;        /* times the link came up */
++	uint32_t drops;      /* times the link went down or failed to come up */
++	int last_error;      /* lwIP PPPERR_* of the last failure */
++	uint32_t retry_ms;   /* current back-off */
++};
++
++void netlink_init(void);
++void netlink_poll(void);
++void netlink_get_status(struct netlink_status *st);
++const char *netlink_state_str(enum netlink_state s);
++
++/* Back-off between reconnect attempts: doubles from MIN to MAX. */
++#ifndef NETLINK_RETRY_MIN_MS
++#define NETLINK_RETRY_MIN_MS 1000
++#endif
++#ifndef NETLINK_RETRY_MAX_MS
++#define NETLINK_RETRY_MAX_MS 30000
++#endif
++
++#endif /* FANPICO_NETLINK_H */
+diff --git a/src/netlink_port.h b/src/netlink_port.h
+new file mode 100644
+index 0000000..bede28e
+--- /dev/null
++++ b/src/netlink_port.h
+@@ -0,0 +1,23 @@
++/* netlink_port.h
++   CUBIX K80 (C18): the byte-stream port under netlink_ppp.c.
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Firmware: netlink_rp2.c (UART with an interrupt-fed receive ring).
++   Host tests: contrib/cubix/netlink_test/ (a socket standing in for the wire).
++*/
++
++#ifndef FANPICO_NETLINK_PORT_H
++#define FANPICO_NETLINK_PORT_H 1
++
++#include <stdint.h>
++
++void netlink_port_init(void);
++/* Non-blocking: copy up to len received bytes into buf, return the count. */
++int netlink_port_read(uint8_t *buf, int len);
++/* Send len bytes; bytes that cannot be sent are dropped, as on a wire. */
++void netlink_port_write(const uint8_t *buf, int len);
++/* Bytes lost because the receive ring was full (0 on the host). */
++uint32_t netlink_port_overruns(void);
++
++#endif /* FANPICO_NETLINK_PORT_H */
+diff --git a/src/netlink_ppp.c b/src/netlink_ppp.c
+new file mode 100644
+index 0000000..0282586
+--- /dev/null
++++ b/src/netlink_ppp.c
+@@ -0,0 +1,152 @@
++/* netlink_ppp.c
++   CUBIX K80 (C18): PPP-over-UART client that gives lwIP an IP link
++   through an external Wi-Fi module.
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Platform-independent: everything below the byte stream is in
++   netlink_port.h, so the same file runs in the host test against a
++   second lwIP instance acting as the PPP server.
++
++   Behaviour:
++   - netlink_init() starts lwIP and dials. netlink_poll() must be called
++     often from one loop (core0 on the RP2350); it feeds received bytes to
++     lwIP and runs the lwIP timers.
++   - Link loss is found by LCP echo (every NETLINK_LCP_ECHO_S seconds,
++     dead after LCP_MAXECHOFAILS misses), or when the module stops
++     answering negotiation.
++   - After any failure the client waits, then dials again. The wait
++     doubles from NETLINK_RETRY_MIN_MS up to NETLINK_RETRY_MAX_MS and
++     resets once the link comes up.
++   - No PPP authentication: the link is a wire inside the enclosure. All
++     remote access is protected end to end by TLS and SSH on the RP2350.
++*/
++
++#include <string.h>
++
++#include "lwip/init.h"
++#include "lwip/timeouts.h"
++#include "lwip/netif.h"
++#include "netif/ppp/pppos.h"
++
++#include "netlink.h"
++#include "netlink_port.h"
++
++#ifdef NETLINK_HOST_TEST
++#include <stdio.h>
++#define NL_LOG(...) do { printf("    netlink: " __VA_ARGS__); printf("\n"); } while (0)
++#else
++#include "fanpico.h"
++#define NL_LOG(...) log_msg(LOG_NOTICE, "netlink: " __VA_ARGS__)
++#endif
++
++#if PPP_SUPPORT && PPPOS_SUPPORT
++
++static struct netif ppp_netif;
++static ppp_pcb *ppp = NULL;
++static struct netlink_status status;
++static uint32_t retry_at_ms;
++
++static const char *state_names[] = { "OFF", "CONNECTING", "UP", "WAIT" };
++
++const char *netlink_state_str(enum netlink_state s)
++{
++	return ((unsigned)s < sizeof(state_names) / sizeof(state_names[0]) ?
++		state_names[s] : "?");
++}
++
++static u32_t output_cb(ppp_pcb *pcb, const void *data, u32_t len, void *ctx)
++{
++	(void)pcb;
++	(void)ctx;
++	netlink_port_write((const uint8_t *)data, (int)len);
++	return len;
++}
++
++static void status_cb(ppp_pcb *pcb, int err, void *ctx)
++{
++	(void)ctx;
++
++	if (err == PPPERR_NONE) {
++		struct netif *nif = ppp_netif(pcb);
++		status.state = NETLINK_UP;
++		status.local_ip = ip4_addr_get_u32(netif_ip4_addr(nif));
++		status.peer_ip = ip4_addr_get_u32(netif_ip4_gw(nif));
++		status.ups++;
++		status.retry_ms = NETLINK_RETRY_MIN_MS;
++		NL_LOG("link up, address %s", ip4addr_ntoa(netif_ip4_addr(nif)));
++		return;
++	}
++
++	/* Any error ends this attempt; lwIP has returned the PCB to the
++	 * dead phase, so it can be dialled again after the back-off. */
++	if (status.state == NETLINK_UP || status.state == NETLINK_CONNECTING)
++		status.drops++;
++	status.last_error = err;
++	status.local_ip = 0;
++	status.peer_ip = 0;
++	status.state = NETLINK_WAIT;
++	retry_at_ms = sys_now() + status.retry_ms;
++	NL_LOG("link down (PPP error %d), retry in %lu ms", err,
++	       (unsigned long)status.retry_ms);
++	status.retry_ms *= 2;
++	if (status.retry_ms > NETLINK_RETRY_MAX_MS)
++		status.retry_ms = NETLINK_RETRY_MAX_MS;
++}
++
++static void dial(void)
++{
++	err_t r = ppp_connect(ppp, 0);
++
++	if (r == ERR_OK) {
++		status.state = NETLINK_CONNECTING;
++	} else {
++		status.state = NETLINK_WAIT;
++		retry_at_ms = sys_now() + status.retry_ms;
++	}
++}
++
++void netlink_init(void)
++{
++	memset(&status, 0, sizeof(status));
++	status.retry_ms = NETLINK_RETRY_MIN_MS;
++
++	netlink_port_init();
++	lwip_init();
++
++	ppp = pppos_create(&ppp_netif, output_cb, status_cb, NULL);
++	if (!ppp) {
++		NL_LOG("pppos_create failed");
++		return;
++	}
++#if PPP_AUTH_SUPPORT
++	ppp_set_auth(ppp, PPPAUTHTYPE_NONE, NULL, NULL);
++#endif
++	ppp_set_default(ppp);
++	ppp_set_usepeerdns(ppp, 1);
++	dial();
++}
++
++void netlink_poll(void)
++{
++	uint8_t buf[256];
++	int n;
++
++	if (!ppp)
++		return;
++
++	while ((n = netlink_port_read(buf, sizeof(buf))) > 0)
++		pppos_input(ppp, buf, n);
++
++	sys_check_timeouts();
++
++	if (status.state == NETLINK_WAIT && (int32_t)(sys_now() - retry_at_ms) >= 0)
++		dial();
++}
++
++void netlink_get_status(struct netlink_status *st)
++{
++	*st = status;
++}
++
++#endif /* PPP_SUPPORT && PPPOS_SUPPORT */
+diff --git a/src/netlink_rp2.c b/src/netlink_rp2.c
+new file mode 100644
+index 0000000..0db124f
+--- /dev/null
++++ b/src/netlink_rp2.c
+@@ -0,0 +1,144 @@
++/* netlink_rp2.c
++   CUBIX K80 (C18): RP2350 side of the link to the Wi-Fi module.
++   UART byte transport for netlink_ppp.c, plus the lwIP NO_SYS time hooks.
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   - UART NETLINK_UART at NETLINK_BAUD, 8N1, no flow control (the
++     RP2350-Zero header has no free CTS/RTS pins).
++   - RX: interrupt-fed ring of NETLINK_RX_RING bytes. If the core0 loop
++     stalls long enough to fill it, bytes are dropped and counted; PPP
++     discards the damaged frame and TCP resends it.
++   - TX: interrupt-drained ring of NETLINK_TX_RING bytes, so lwIP never
++     waits on the wire. A frame that does not fit is dropped and counted;
++     again TCP resends.
++   - All lwIP calls stay on core0 (netlink_poll()); the interrupt handler
++     touches only the rings.
++*/
++
++#include "pico/stdlib.h"
++#include "hardware/uart.h"
++#include "hardware/irq.h"
++#include "hardware/sync.h"
++
++#include "lwip/sys.h"
++
++#include "fanpico.h"
++#include "netlink_port.h"
++
++#if NETLINK_PPP
++
++#ifndef NETLINK_RX_RING
++#define NETLINK_RX_RING 8192    /* about 180 ms at 460800 baud */
++#endif
++#ifndef NETLINK_TX_RING
++#define NETLINK_TX_RING 4096
++#endif
++#if (NETLINK_RX_RING & (NETLINK_RX_RING - 1)) || (NETLINK_TX_RING & (NETLINK_TX_RING - 1))
++#error "netlink ring sizes must be powers of two"
++#endif
++
++#define NL_UART  UART_INSTANCE(NETLINK_UART)
++#define NL_IRQ   UART_IRQ_NUM(NL_UART)
++
++static uint8_t rx_ring[NETLINK_RX_RING];
++static uint8_t tx_ring[NETLINK_TX_RING];
++static volatile uint32_t rx_head, rx_tail;   /* head: IRQ writes; tail: loop reads */
++static volatile uint32_t tx_head, tx_tail;   /* head: loop writes; tail: IRQ reads */
++static volatile uint32_t rx_overruns;        /* ring full, or UART FIFO overrun */
++static uint32_t tx_drops;
++
++
++/* lwIP NO_SYS hooks (the SDK's pico_lwip_nosys needs async_context,
++ * which this firmware does not use). */
++u32_t sys_now(void)
++{
++	return to_ms_since_boot(get_absolute_time());
++}
++
++u32_t sys_jiffies(void)
++{
++	return time_us_32();
++}
++
++
++/* Move bytes from the TX ring into the UART FIFO. Called from the IRQ,
++ * and from netlink_port_write() with interrupts off. */
++static void tx_fill(void)
++{
++	uart_hw_t *hw = uart_get_hw(NL_UART);
++
++	while (tx_tail != tx_head && !(hw->fr & UART_UARTFR_TXFF_BITS)) {
++		hw->dr = tx_ring[tx_tail & (NETLINK_TX_RING - 1)];
++		tx_tail++;
++	}
++	uart_set_irqs_enabled(NL_UART, true, tx_tail != tx_head);
++}
++
++static void netlink_uart_irq(void)
++{
++	uart_hw_t *hw = uart_get_hw(NL_UART);
++
++	while (!(hw->fr & UART_UARTFR_RXFE_BITS)) {
++		uint32_t d = hw->dr;
++		if (d & UART_UARTDR_OE_BITS)
++			rx_overruns++;
++		if (rx_head - rx_tail >= NETLINK_RX_RING) {
++			rx_overruns++;
++			continue;
++		}
++		rx_ring[rx_head & (NETLINK_RX_RING - 1)] = (uint8_t)d;
++		rx_head++;
++	}
++	tx_fill();
++}
++
++void netlink_port_init(void)
++{
++	uart_init(NL_UART, NETLINK_BAUD);
++	gpio_set_function(NETLINK_TX_PIN, UART_FUNCSEL_NUM(NL_UART, NETLINK_TX_PIN));
++	gpio_set_function(NETLINK_RX_PIN, UART_FUNCSEL_NUM(NL_UART, NETLINK_RX_PIN));
++	gpio_pull_up(NETLINK_RX_PIN);   /* idle-high if the module is unplugged */
++	uart_set_hw_flow(NL_UART, false, false);
++	uart_set_format(NL_UART, 8, 1, UART_PARITY_NONE);
++	uart_set_fifo_enabled(NL_UART, true);
++
++	irq_set_exclusive_handler(NL_IRQ, netlink_uart_irq);
++	irq_set_enabled(NL_IRQ, true);
++	uart_set_irqs_enabled(NL_UART, true, false);
++	log_msg(LOG_NOTICE, "netlink: UART%d at %u baud (TX GP%d, RX GP%d)",
++		NETLINK_UART, NETLINK_BAUD, NETLINK_TX_PIN, NETLINK_RX_PIN);
++}
++
++int netlink_port_read(uint8_t *buf, int len)
++{
++	int n = 0;
++
++	while (n < len && rx_tail != rx_head) {
++		buf[n++] = rx_ring[rx_tail & (NETLINK_RX_RING - 1)];
++		rx_tail++;
++	}
++	return n;
++}
++
++void netlink_port_write(const uint8_t *buf, int len)
++{
++	uint32_t irq = save_and_disable_interrupts();
++
++	if ((uint32_t)len > NETLINK_TX_RING - (tx_head - tx_tail)) {
++		tx_drops++;      /* whole frame or nothing: a partial frame is junk */
++	} else {
++		for (int i = 0; i < len; i++)
++			tx_ring[(tx_head + i) & (NETLINK_TX_RING - 1)] = buf[i];
++		tx_head += len;
++		tx_fill();
++	}
++	restore_interrupts(irq);
++}
++
++uint32_t netlink_port_overruns(void)
++{
++	return rx_overruns + tx_drops;
++}
++
++#endif /* NETLINK_PPP */
+-- 
+2.43.0
+
