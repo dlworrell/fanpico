@@ -463,7 +463,7 @@ def labels(b):
 
 
 def stackup():
-    """Write 2 oz outer and 0.5 oz inner copper into the board file.
+    """Write 2 oz outer and 1 oz inner copper into the board file.
 
     The Gerber job file repeats these figures to the fabricator.  KiCad's
     Python interface can't set them, so this edits the saved file.
@@ -476,7 +476,7 @@ def stackup():
                           f'(epsilon_r 4.4) (loss_tangent 0.02))')
     rows = ['(layer "F.SilkS" (type "Top Silk Screen"))', '(layer "F.Paste" (type "Top Solder Paste"))',
             '(layer "F.Mask" (type "Top Solder Mask") (thickness 0.01))',
-            cu("F.Cu", .07), di(1, "prepreg", .2), cu("In1.Cu", .0152), di(2, "core", 1.0096), cu("In2.Cu", .0152),
+            cu("F.Cu", .07), di(1, "prepreg", .2), cu("In1.Cu", .035), di(2, "core", .97), cu("In2.Cu", .035),
             di(3, "prepreg", .2), cu("B.Cu", .07),
             '(layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))', '(layer "B.Paste" (type "Bottom Solder Paste"))',
             '(layer "B.SilkS" (type "Bottom Silk Screen"))', '(copper_finish "ENIG")', "(dielectric_constraints no)"]
