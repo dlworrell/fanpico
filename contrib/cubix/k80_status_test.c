@@ -23,7 +23,7 @@ static void check(const char *what, int ok)
 	if (!ok) failures++;
 }
 
-/* a healthy 0400Z_K80 at time t: 4 fans at 100%, 18,000 rpm, 4 buses OK,
+/* a healthy 0400Z_K80 at time t: 4 fans at 100%, 23,000 rpm, 4 buses OK,
    8 probes fresh */
 static void healthy(struct k80_inputs *in, uint32_t t)
 {
@@ -36,7 +36,7 @@ static void healthy(struct k80_inputs *in, uint32_t t)
 	in->populated = 0x0f;
 	for (int i = 0; i < 4; i++) {
 		in->duty[i] = 100;
-		in->rpm[i] = 18000 + 10 * i;
+		in->rpm[i] = 23000 + 10 * i;
 	}
 	in->n_buses = 4;
 	for (int b = 0; b < 4; b++) {
@@ -55,7 +55,7 @@ static void booting(struct k80_inputs *in, uint32_t t)
 {
 	healthy(in, t);
 	for (int i = 0; i < 4; i++)
-		in->rpm[i] = t >= 2000 ? 18000 : 9.0f * t;
+		in->rpm[i] = t >= 2000 ? 23000 : 11.5f * t;
 	if (t < 5500)
 		for (int p = 0; p < 8; p++)
 			in->probe_state[p] = K80_PROBE_STALE;
@@ -101,6 +101,9 @@ static void probe_missing(struct k80_inputs *in, uint32_t t) { healthy(in, t); i
 static void probe_stale(struct k80_inputs *in, uint32_t t) { healthy(in, t); in->probe_state[2] = K80_PROBE_STALE; }
 static void no_probes(struct k80_inputs *in, uint32_t t) { healthy(in, t); in->n_probes = 0; }
 static void low_duty(struct k80_inputs *in, uint32_t t) { healthy(in, t); in->duty[0] = 50; }
+static void rated_fastest(struct k80_inputs *in, uint32_t t) { healthy(in, t); in->rpm[3] = 24840; }
+static void rated_slowest(struct k80_inputs *in, uint32_t t) { healthy(in, t); in->rpm[3] = 21160; }
+static void half_speed(struct k80_inputs *in, uint32_t t) { healthy(in, t); in->rpm[3] = 12000; }
 static void too_fast(struct k80_inputs *in, uint32_t t) { healthy(in, t); in->rpm[3] = 40000; }
 static void core1_hung(struct k80_inputs *in, uint32_t t) { healthy(in, t); in->core1_age_ms = t > 30000 ? t - 30000 + 300 : 300; }
 static void spare_outputs(struct k80_inputs *in, uint32_t t) { healthy(in, t); in->n_fans = 8; }   /* fans 5-8 at 0 rpm, 0% */
@@ -124,7 +127,7 @@ static int unit(void)
 	k80_status_init(&s);
 	healthy(&in, 20000);
 	step(&s, &in, buf);
-	check("healthy: the line is OK, with each fan's rpm", !strcmp(buf, "OK fans 18000,18010,18020,18030 rpm; 8 probes fresh; buses OK"));
+	check("healthy: the line is OK, with each fan's rpm", !strcmp(buf, "OK fans 23000,23010,23020,23030 rpm; 8 probes fresh; buses OK"));
 
 	k80_status_init(&s);
 	run(&s, 0, 30000, booting, &c);
@@ -178,6 +181,15 @@ static int unit(void)
 	k80_status_init(&s);
 	run(&s, 0, 20000, low_duty, &c);
 	check("fan1 commanded at 50%: FAULT", c.ok == 0 && !strcmp(c.last, "FAULT fan1 at 50%"));
+	k80_status_init(&s);
+	run(&s, 0, 20000, rated_fastest, &c);
+	check("fan4 at 24,840 rpm, the fastest Delta rates it: OK", c.ok > 0 && !strncmp(c.last, "OK ", 3));
+	k80_status_init(&s);
+	run(&s, 0, 20000, rated_slowest, &c);
+	check("fan4 at 21,160 rpm, the slowest Delta rates it: OK", c.ok > 0 && !strncmp(c.last, "OK ", 3));
+	k80_status_init(&s);
+	run(&s, 0, 20000, half_speed, &c);
+	check("fan4 at 12,000 rpm while commanded 100%: FAULT", c.ok == 0 && !strcmp(c.last, "FAULT fan4 12000 rpm"));
 	k80_status_init(&s);
 	run(&s, 0, 20000, too_fast, &c);
 	check("fan4 tach at 40,000 rpm (not believable): FAULT", c.ok == 0 && !strcmp(c.last, "FAULT fan4 40000 rpm"));
