@@ -462,11 +462,36 @@ def labels(b):
     text(b, "FIT U2 OR U3, NEVER BOTH", 8.6, 59.2, .8)
 
 
+def stackup():
+    """Write 2 oz outer and 0.5 oz inner copper into the board file.
+
+    The Gerber job file repeats these figures to the fabricator.  KiCad's
+    Python interface can't set them, so this edits the saved file.
+    """
+    s = open(PCB).read()
+    if "(stackup" in s:
+        return
+    cu = lambda n, t: f'(layer "{n}" (type "copper") (thickness {t}))'
+    di = lambda i, k, t: (f'(layer "dielectric {i}" (type "{k}") (thickness {t}) (material "FR4") '
+                          f'(epsilon_r 4.4) (loss_tangent 0.02))')
+    rows = ['(layer "F.SilkS" (type "Top Silk Screen"))', '(layer "F.Paste" (type "Top Solder Paste"))',
+            '(layer "F.Mask" (type "Top Solder Mask") (thickness 0.01))',
+            cu("F.Cu", .07), di(1, "prepreg", .2), cu("In1.Cu", .0152), di(2, "core", 1.0096), cu("In2.Cu", .0152),
+            di(3, "prepreg", .2), cu("B.Cu", .07),
+            '(layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))', '(layer "B.Paste" (type "Bottom Solder Paste"))',
+            '(layer "B.SilkS" (type "Bottom Silk Screen"))', '(copper_finish "ENIG")', "(dielectric_constraints no)"]
+    assert s.count("(setup") == 1
+    with open(PCB, "w") as f:
+        f.write(s.replace("(setup", "(setup (stackup " + "\n".join(rows) + ")", 1))
+    pcbnew.SaveBoard(PCB, pcbnew.LoadBoard(PCB))
+
+
 def finish():
     b = pcbnew.LoadBoard(PCB)
     assert pcbnew.ImportSpecctraSES(b, os.environ.get("SES", f"{TMP}/board.ses"))
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     pcbnew.SaveBoard(PCB, b)
+    stackup()
     b.BuildConnectivity()
     print("unrouted:", b.GetConnectivity().GetUnconnectedCount(False), "tracks:", len(b.GetTracks()))
 

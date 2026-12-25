@@ -2,6 +2,7 @@
 SPDX-License-Identifier: GPL-3.0-or-later"""
 import csv
 import glob
+import json
 import os
 import shutil
 import subprocess
@@ -27,6 +28,9 @@ def main():
         "F.Cu,In1.Cu,In2.Cu,B.Cu,F.Paste,B.Paste,F.Silkscreen,B.Silkscreen,F.Mask,B.Mask,Edge.Cuts", "-o", G + "/", PCB)
     cli("pcb", "export", "drill", "--excellon-separate-th", "-o", G + "/", PCB)
     files = sorted(glob.glob(G + "/*"))
+    job = json.load(open(next(f for f in files if f.endswith(".gbrjob"))))
+    outer = {m["Name"]: m["Thickness"] for m in job["MaterialStackup"] if m["Type"] == "Copper"}
+    assert outer["F.Cu"] >= .07 and outer["B.Cu"] >= .07, f"the job file must ask for 2 oz outer copper: {outer}"
     with zipfile.ZipFile(f"{G}/{NAME}-gerbers.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for f in files:
             z.write(f, os.path.basename(f))

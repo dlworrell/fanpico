@@ -82,6 +82,10 @@ Pins follow `src/boards/0400Z_K80.h`, plus the cutoff heartbeat on GP26.
 
 ## Rebuilding
 
+Change parts and nets in `tools/design.py`, and placement or copper rules in
+`tools/gen_pcb.py`. The schematic and board are generated, so edits made only in
+KiCad are lost at the next rebuild.
+
     cd tools
     python3 gen_sch.py && python3 check_net.py
     python3 gen_pcb.py place      # writes /tmp/k80/board.dsn
