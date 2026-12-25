@@ -87,6 +87,7 @@ Pins follow `src/boards/0400Z_K80.h`, plus the cutoff heartbeat on GP26.
     python3 gen_pcb.py place      # writes /tmp/k80/board.dsn
     # route board.dsn with Freerouting 1.9 to /tmp/k80/board.ses
     python3 gen_pcb.py finish
+    # anything unrouted: gen_pcb.py again, route once more, gen_pcb.py finish
     python3 export.py
 
 `place` starts the board again and discards routing.
