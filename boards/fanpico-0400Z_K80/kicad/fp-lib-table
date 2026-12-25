@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "FANPICO_0400Z")(type "KiCad")(uri "${KIPRJMOD}/FANPICO_0400Z.pretty")(options "")(descr "Parts specific to the 0400Z_K80 carrier"))
+)
