@@ -29,6 +29,7 @@ with `tools/design.py`, and reading each chip's datasheet. See
 | Layers, thickness | 4, 1.6 mm |
 | Copper | Outer **2 oz** (the 12 V path relies on it), inner 1 oz |
 | Finish | ENIG |
+| Colours | Red solder mask, white silkscreen |
 | Smallest hole, track, gap | 0.3 mm, 0.24 mm pad width, 0.2 mm |
 
 Do not swap the footprint of U1 for a standard QFN-24. The TPS259824O has two
@@ -44,6 +45,8 @@ Upload the Gerber zip, then all three files in `pcbway/`. Quote page settings:
 
 - 100 x 100 mm, 4 layers, FR-4, 1.6 mm, 8/8 mil, 0.3 mm hole, tenting vias
 - Immersion gold (ENIG), **finished copper 2 oz**, inner copper 1 oz
+- **Red** solder mask, white silkscreen
+- Quantity 5, all 5 assembled
 - Assembly: Turnkey, single pieces, top side, function test **Yes**, firmware loading **No**
 - 52 unique parts, 162 SMD parts, 14 through-hole parts
 - Accept substitutes: No. The parts list says which lines may change

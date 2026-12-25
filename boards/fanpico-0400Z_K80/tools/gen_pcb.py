@@ -474,12 +474,12 @@ def stackup():
     cu = lambda n, t: f'(layer "{n}" (type "copper") (thickness {t}))'
     di = lambda i, k, t: (f'(layer "dielectric {i}" (type "{k}") (thickness {t}) (material "FR4") '
                           f'(epsilon_r 4.4) (loss_tangent 0.02))')
-    rows = ['(layer "F.SilkS" (type "Top Silk Screen"))', '(layer "F.Paste" (type "Top Solder Paste"))',
-            '(layer "F.Mask" (type "Top Solder Mask") (thickness 0.01))',
+    rows = ['(layer "F.SilkS" (type "Top Silk Screen") (color "White"))', '(layer "F.Paste" (type "Top Solder Paste"))',
+            '(layer "F.Mask" (type "Top Solder Mask") (color "Red") (thickness 0.01))',
             cu("F.Cu", .07), di(1, "prepreg", .2), cu("In1.Cu", .035), di(2, "core", .97), cu("In2.Cu", .035),
             di(3, "prepreg", .2), cu("B.Cu", .07),
-            '(layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))', '(layer "B.Paste" (type "Bottom Solder Paste"))',
-            '(layer "B.SilkS" (type "Bottom Silk Screen"))', '(copper_finish "ENIG")', "(dielectric_constraints no)"]
+            '(layer "B.Mask" (type "Bottom Solder Mask") (color "Red") (thickness 0.01))', '(layer "B.Paste" (type "Bottom Solder Paste"))',
+            '(layer "B.SilkS" (type "Bottom Silk Screen") (color "White"))', '(copper_finish "ENIG")', "(dielectric_constraints no)"]
     assert s.count("(setup") == 1
     with open(PCB, "w") as f:
         f.write(s.replace("(setup", "(setup (stackup " + "\n".join(rows) + ")", 1))

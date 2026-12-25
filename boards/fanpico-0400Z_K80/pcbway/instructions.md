@@ -1,7 +1,7 @@
 # FANPICO-0400Z_K80 rev A: assembly and functional test instructions
 
 Four-fan controller, 100 x 100 mm, 4 layers, parts on the top side only.
-This is a first prototype. Please send photos of the first finished board and
+Quantity: 5 boards, all 5 assembled and tested. This is a first prototype. Please send photos of the first finished board and
 wait for approval before you assemble the rest.
 
 ## 1. Bare board
@@ -11,6 +11,7 @@ wait for approval before you assemble the rest.
 | Layers and thickness | 4 layers, 1.6 mm, FR-4 TG150 |
 | Finished copper | **Outer 2 oz, inner 1 oz.** Do not reduce the outer copper |
 | Surface finish | ENIG |
+| Colours | Red solder mask, white silkscreen |
 | Minimum hole, track, gap | 0.3 mm, 0.2 mm, 0.2 mm |
 | Vias | Tented |
 
