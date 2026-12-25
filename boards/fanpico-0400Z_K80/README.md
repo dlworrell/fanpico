@@ -49,6 +49,8 @@ Upload the Gerber zip, then all three files in `pcbway/`. Quote page settings:
 - Quantity 5, all 5 assembled
 - Assembly: Turnkey, single pieces, top side, function test **Yes**, firmware loading **No**
 - 52 unique parts, 162 SMD parts, 14 through-hole parts
+- Workmanship: ask for **IPC-A-610 Class 3** on the assembly, confirmed in writing. The bare board stays Class 2.
+  Class 3 covers how well the board is put together. It does not certify the design
 - Accept substitutes: No. The parts list says which lines may change
 
 In this version PCBWay also fits U2, U4, U5 and J3. Before paying, confirm in the

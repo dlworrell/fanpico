@@ -14,6 +14,7 @@ wait for approval before you assemble the rest.
 | Colours | Red solder mask, white silkscreen |
 | Minimum hole, track, gap | 0.3 mm, 0.2 mm, 0.2 mm |
 | Vias | Tented |
+| Bare-board class | IPC Class 2. The design's 0.1 mm via rings are not drawn for Class 3 |
 
 ## 2. Assembly
 
@@ -31,6 +32,20 @@ wait for approval before you assemble the rest.
    Rotations in the centroid file follow KiCad. Send us any that disagree.
 7. No substitutes for lines marked "NO" in the BOM. Suffixes matter: TPS2553DBVR**-1**,
    TPS2595**40**, TPS259824**O** and TPS3823**A** behave differently from similar parts.
+8. U5 is normally sold with a small Wi-Fi antenna. Pack it with the board; do not fit it.
+
+### Workmanship and records
+
+**Workmanship: IPC-A-610 Class 3** for the assembled boards, including the hand-soldered
+modules and connectors. Please confirm in the quote, in writing, that you accept this and
+which revision of the standard you inspect to. If any joint cannot reach Class 3,
+tell us which one and why before you start. Do not lower the class without asking.
+
+Send these with the boards, by serial number:
+
+- Certificate of conformance naming IPC-A-610 Class 3 and the revision
+- Inspection report, with the X-ray images from step 4
+- The measured values from the functional test below
 
 ## 3. Functional test
 
@@ -87,5 +102,5 @@ change part values to make a step pass.
 ## 4. Not covered by this test
 
 Firmware, Wi-Fi, the LCD, real fans, temperature probes and the external relay are not
-tested here. A board that passes is correctly built. It is not approved for use
-with mains equipment.
+tested here. A board that passes is correctly built. Neither the test nor Class 3
+workmanship certifies the design, its electrical safety, or its use with mains equipment.
