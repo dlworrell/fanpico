@@ -38,6 +38,7 @@ FIX = {
     "U2": (10.6, 47.6, 180), "U3": (5.5, 66.8, 0), "U5": (11.6, 80.2, 90), "U4": (88, 52, 270),
     "U6": (60, 47, 0), "J3": (73.5, 69.5, 90), "J4": (81, 94, 0),
     "J21": (29, 94, 0), "J22": (42, 94, 0), "J23": (55, 94, 0), "J24": (68, 94, 0),
+    "J5": (10.9, 94, 0), "U35": (21, 94.5, 0), "R67": (18, 91.9, 0), "R68": (18, 97.2, 180),
     "SW1": (8, 30.5, 0), "SW2": (32, 73, 0), "U32": (34, 52, 0),
 }
 # wished positions, in order of importance
@@ -82,6 +83,7 @@ WISH += [
     ("TP1", 24, 17.5, 0), ("TP2", 28, 35, 0), ("TP3", 24, 48, 0), ("TP4", 60, 56, 0), ("TP5", 24, 52, 0), ("TP6", 50, 57, 0),
     ("TP7", 54, 57, 0), ("TP8", 46, 57, 0), ("TP9", 68, 57, 0), ("TP10", 50, 61, 0), ("TP11", 42, 61, 0), ("TP12", 46, 61, 0),
     ("TP13", 64, 70, 0), ("TP14", 11.5, 26.5, 0),
+    ("R71", 57, 72, 0), ("Q3", 60.5, 73, 0), ("C49", 24.3, 90.5, 0), ("R69", 24.3, 88.5, 0), ("D24", 25, 84, 90), ("R70", 25, 80, 90), ("TP15", 27, 76, 0),
 ]
 
 
@@ -253,6 +255,7 @@ def place():
         track(b, 18.09, y, 18.9, y, "GND", .24)
     track(b, 19.25, 25.91, 19.25, 25.1, "GND", .24); track(b, 19.25, 22.09, 19.25, 23, "GND", .24)
     track(b, 19.75, 22.09, 19.25, 22.09, "GND", .24)
+    isolate(b)
     hand_routes(b, fps)
     fanout(b)
     # heat path under the fan eFuses; 0.3 mm holes stay in the fab's lowest price band
@@ -261,7 +264,7 @@ def place():
             via(b, x - 2.2 + d, 21, "GND", .5, .3)
         track(b, x - 2.95, 20.05, x - 2.95, 21, "GND", .25)
     # legends
-    text(b, "FANPICO-0400Z_K80 REV A", 56, 65.5, 1.5)
+    text(b, "FANPICO-0400Z_K80 REV B", 56, 65.5, 1.5)
     text(b, "DRAFT: NOT BENCH TESTED", 56, 68, 1)
     labels(b)
     pcbnew.SaveBoard(PCB, b)
@@ -275,6 +278,9 @@ def export(b):
     # The router treats a pour as connected even where tracks cut it up, so it
     # only gets the inner planes; outer pours are filled round its tracks.
     for z in list(b.Zones()):
+        if z.GetIsRuleArea():
+            z.SetDoNotAllowTracks(True)
+            continue
         if z.IsOnLayer(F) or z.IsOnLayer(B):
             keep = [l for l in (I1, I2) if z.IsOnLayer(l)]
             if keep:
@@ -309,6 +315,24 @@ def track(b, x0, y0, x1, y1, net, w, layer=F):
     b.Add(t)
 
 
+def isolate(b):
+    """Keep every copper area and via away from the Cubix side of U35."""
+    z = pcbnew.ZONE(b)
+    z.SetIsRuleArea(True)
+    ls = pcbnew.LSET()
+    for l in (F, I1, I2, B):
+        ls.AddLayer(l)
+    z.SetLayerSet(ls)
+    z.SetZoneName("CUBIX_SIDE")
+    z.SetDoNotAllowCopperPour(True); z.SetDoNotAllowVias(True); z.SetDoNotAllowTracks(False)
+    z.SetDoNotAllowPads(False); z.SetDoNotAllowFootprints(False)
+    o = z.Outline()
+    o.NewOutline()
+    for x, y in rect(7.8, 90, 21.8, 99.6):
+        o.Append(V(x, y))
+    b.Add(z)
+
+
 def hand_routes(b, fps):
     """Short routes the autorouter tends to box in."""
     def at(r, n):
@@ -323,6 +347,11 @@ def hand_routes(b, fps):
         (x1, y1), (x5, y5) = at(r, 1), at(r, 5)
         m = (x1 + x5) / 2
         path(net, .3, (x1, y1), (m, y1), (m, y5), (x5, y5))
+    # the Cubix side of the optocoupler: nothing else may pass here
+    for net, w, a, k in (("/CUBIX_IN_P", .3, at("J5", 1), at("R67", 1)), ("/CUBIX_IN_N", .3, at("J5", 2), at("R68", 2))):
+        path(net, w, a, (a[0], k[1]), k)
+    for net, a, k in (("/CUBIX_IN_A", at("R67", 2), at("U35", 1)), ("/CUBIX_IN_K", at("R68", 1), at("U35", 2))):
+        path(net, .3, a, (a[0], k[1]), k)
     # buffer supply and enables, under the package
     (x1, y1), (x4, y4), (x14, y14), (x13, y13), (x10, y10) = (at("U6", n) for n in (1, 4, 14, 13, 10))
     l, r = x1 + 1.35, x14 - 1.35
@@ -417,6 +446,9 @@ def refs(b):
                 r = (q(x.GetX()), q(x.GetY()), q(x.GetRight()), q(x.GetBottom()))
                 if (r[2] - r[0]) * (r[3] - r[1]) < 12:
                     pads.append(r)
+                elif g.GetShape() == pcbnew.SHAPE_T_RECT:   # an outline: its four edges
+                    x0, y0, x1, y1 = r
+                    pads += [(x0, y0, x1, y0 + .2), (x0, y1 - .2, x1, y1), (x0, y0, x0 + .2, y1), (x1 - .2, y0, x1, y1)]
     for d in b.GetDrawings():
         if d.GetLayer() == pcbnew.F_SilkS:
             x = d.GetBoundingBox(); pads.append((q(x.GetX()), q(x.GetY()), q(x.GetRight()), q(x.GetBottom())))
@@ -457,6 +489,7 @@ def labels(b):
     for i, x in enumerate((31.5, 44.5, 57.5, 70.5)):
         text(b, f"K80-{i + 1}", x, 98.9, 1)
     text(b, "SSR+  SSR-  ARM  GND", 84.8, 98.9, .8)
+    text(b, "CUBIX 12V", 12.2, 98.9, .8)
     text(b, "INPUT", 8, 34, .8); text(b, "PROBES", 32, 69.4, .8)
     text(b, "LCD: 3V3 GND CS RST DC MOSI SCK LED", 82, 72, .8)
     text(b, "FIT U2 OR U3, NEVER BOTH", 8.6, 59.2, .8)

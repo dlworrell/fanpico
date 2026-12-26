@@ -34,7 +34,9 @@ is still required.
 | C21 | Wi-Fi module firmware (ESP32-C3, ESP-IDF v5.4): PPP server to the RP2350, outbound NAT, HTTPS/SSH forwards only from the allow-list with the client address kept, no direct route to 10.42.0.x; USB console | `wifi_module/`, `docs/` |
 | C06 | Fans at full speed from power-on: the K80 profiles keep every fan PWM output at 100% through the PWM set-up until the first `update_outputs()` (these fans stop at 0%); no low pulse in the pre-setup either | `src/pwm.c`, `src/fanpico.c`, `pwm_boot_sim.c`, `docs/` |
 | C07 | Status line for the K80 test kit's guard (llm.asm `scripts/k80/guard.sh`): `OK` twice a second while core1 is alive, no eFuse fault, every 1-Wire bus OK, every bound probe fresh and every populated fan at speed; `WAIT`/`WARN` while starting or debouncing; latched `FAULT <reasons>` | `src/k80_status.c`, `src/fanpico.c`, `k80_status_test.*`, `docs/` |
+| C26 | Isolated "is the Cubix on?" input on board rev B (J5, optocoupler), read with `SYS:CUBIX?`; an indication, not permission to touch | `src/fault_ladder*`, `src/command.c`, `boards/fanpico-0400Z_K80/`, `docs/` |
 | Rev 7 | Parts list for the whole cooler with the current choices: FFB0412UHN-SP4Z fans, assembled rev A boards, 12 V supply, wiring, duct hardware and cleaning supplies. Host computer parts are no longer listed | `bom/CUBIX-K80-BOM-Rev7-DRAFT.csv` |
+| Rev 8 | Rev 7 with controller board rev B, its fitted optocoupler and the Cubix sense lead | `bom/CUBIX-K80-BOM-Rev8-DRAFT.csv` |
 | Duct | J-shaped intake duct for one K80, revision 2 (CC BY-SA 4.0, not GPL). Never printed or tested | `duct/` |
 
 `contrib/cubix/upstream/` holds a patch for upstream fanpico, prepared
@@ -44,7 +46,7 @@ contains no CUBIX code and has not been sent upstream; see its README.
 ## Tests
 
 `contrib/cubix/run_tests.sh` runs the host tests with only a C compiler:
-the fault-ladder decoder (192 resistor and ADC corner checks), a
+the fault-ladder decoder (1,152 resistor and ADC corner checks), a
 debounce/latch simulation of the real `src/fault_ladder.c`, a check of
 the `0400Z_K80` pin map, and a four-bus simulation of the real
 `src/onewire_multi.c`.

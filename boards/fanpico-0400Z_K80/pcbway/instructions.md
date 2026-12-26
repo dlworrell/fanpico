@@ -1,4 +1,6 @@
-# FANPICO-0400Z_K80 rev A: assembly and functional test instructions
+# FANPICO-0400Z_K80 rev B: assembly and functional test instructions
+
+**Rev B replaces rev A. Please discard any rev A files.**
 
 Four-fan controller, 100 x 100 mm, 4 layers, parts on the top side only.
 Quantity: 5 boards, all 5 assembled and tested. This is a first prototype. Please send photos of the first finished board and
@@ -32,7 +34,9 @@ wait for approval before you assemble the rest.
    Rotations in the centroid file follow KiCad. Send us any that disagree.
 7. No substitutes for lines marked "NO" in the BOM. Suffixes matter: TPS2553DBVR**-1**,
    TPS2595**40**, TPS259824**O** and TPS3823**A** behave differently from similar parts.
-8. U5 is normally sold with a small Wi-Fi antenna. Pack it with the board; do not fit it.
+8. **U35 (TLP290) is an isolation barrier.** Keep the area between its two rows of pins, and
+   around J5, R67 and R68, clean and free of flux, solder and marks.
+9. U5 is normally sold with a small Wi-Fi antenna. Pack it with the board; do not fit it.
 
 ### Workmanship and records
 
@@ -72,7 +76,7 @@ Test points are labelled on the board. "Short" means a wire to ground (TP5).
 | 10 | J11 to J14, pin 3 (tach) | 3.1 to 3.4 V on each |
 | 11 | J21 to J24, pin 3, then pin 2 | 3.1 to 3.4 V on each |
 | 12 | J3 pins 1 and 8 | 3.1 to 3.4 V |
-| 13 | Measure TP9. Then short TP6, then TP7 instead | 2.9 to 3.1 V, then 1.6 to 1.9 V, then 2.1 to 2.3 V |
+| 13 | Put 12 V on J5 and keep it there up to step 23. The same bench supply may be used. Measure TP9. Then short TP6, then TP7 instead | 2.9 to 3.1 V, then 1.6 to 1.9 V, then 2.1 to 2.3 V |
 
 **Safety cutoff.** Put the 470 ohm resistor between J4 pin 1 and J4 pin 2 and
 measure across it.
@@ -94,6 +98,15 @@ measure across it.
 | 21 | Set the load to 2 A on J11 | Current is limited to 1.3 to 1.7 A, then the output shuts off within one minute and stays off |
 | 22 | Remove the load, press that fan's RESET button | 12 V returns |
 | 23 | Repeat steps 21 and 22 for J12, J13 and J14 | Same |
+
+**Cubix power input (J5).** J5 works with either polarity. Never put more than 13 V on it.
+
+| # | Do this | Pass if |
+|---|---|---|
+| 24 | Everything off and disconnected: resistance from J5 pin 1 to TP5, then J5 pin 2 to TP5 | Above 10 Mohm on both |
+| 25 | 12 V on J1, nothing on J5. Measure TP15 and TP9 | TP15 3.1 to 3.4 V, TP9 2.4 to 2.7 V, red CUBIX ON LED off |
+| 26 | Add 12 V on J5 (pin 1 positive) and measure its current, TP15 and TP9 | 4 to 7 mA, TP15 below 0.4 V, TP9 2.9 to 3.1 V, red CUBIX ON LED on |
+| 27 | Reverse the two wires at J5 | Same as step 26 |
 
 **Report:** please send the measured values for each board by serial number, and
 photos of both sides. If a step fails, stop and send us the readings. Please do not

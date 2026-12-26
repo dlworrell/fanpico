@@ -148,6 +148,9 @@
 #define FAULT_LADDER_R_BASE           20000.0f
 #define FAULT_LADDER_R_BRANCH         2490.0f
 #define FAULT_LADDER_R_INPUT          4990.0f
+/* Rev B: Q3 adds this branch while the optocoupler sees no 12 V from the
+ * Cubix. SYS:CUBIX? reports it. */
+#define FAULT_LADDER_R_SENSE          10000.0f
 #define FAULT_LADDER_WINDOW_FRACTION  0.40f
 #define FAULT_LADDER_SAMPLES          16
 #define FAULT_LADDER_DEBOUNCE         3     /* consecutive identical readings */

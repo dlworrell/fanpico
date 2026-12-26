@@ -1,9 +1,10 @@
-# FANPICO-0400Z_K80 PCB (rev A, draft)
+# FANPICO-0400Z_K80 PCB (rev B, draft)
 
 Four-fan carrier for four Tesla K80 cards in a Cubix expander.
 PCB size: 100 mm x 100 mm, 4 layers.
 
-**This board has never been built, powered or tested.** The checks so far are
+**This board has never been built, powered or tested.** Rev B adds the isolated
+"Cubix power" input, J5. Do not order from rev A files. The checks so far are
 KiCad's electrical and design rules, a pin-by-pin comparison of the schematic netlist
 with `tools/design.py`, and reading each chip's datasheet. See
 "What is not proven" before ordering or connecting anything.
@@ -48,7 +49,7 @@ Upload the Gerber zip, then all three files in `pcbway/`. Quote page settings:
 - **Red** solder mask, white silkscreen
 - Quantity 5, all 5 assembled
 - Assembly: Turnkey, single pieces, top side, function test **Yes**, firmware loading **No**
-- 52 unique parts, 162 SMD parts, 14 through-hole parts
+- 54 unique parts, 171 SMD parts, 15 through-hole parts
 - Workmanship: ask for **IPC-A-610 Class 3** on the assembly, confirmed in writing. The bare board stays Class 2.
   Class 3 covers how well the board is put together. It does not certify the design
 - Accept substitutes: No. The parts list says which lines may change
@@ -75,9 +76,30 @@ With the JLCPCB files, these are left for you:
 | J11 to J14 | Fans 1 to 4, standard order. 1: ground, 2: +12 V, 3: tach, 4: PWM |
 | J21 to J24 | Probes for K80-1 to K80-4. 1: ground, 2: data, 3: +3.3 V |
 | J3 | LCD. 1: +3.3 V, 2: ground, 3: CS, 4: reset, 5: DC, 6: MOSI, 7: SCK, 8: backlight, 9: unused |
+| J5 | Cubix 12 V sense, isolated. Two wires, either way round. **12 V only** |
 | J4 | Panel. 1: SSR +, 2: SSR -, 3: rearm button, 4: ground |
 
 Pins follow `src/boards/0400Z_K80.h`, plus the cutoff heartbeat on GP26.
+
+## Cubix power sense (J5)
+
+A spare 12 V lead from the Cubix lights the LED inside an optocoupler (U35) through
+R67 and R68, about 5 mA. Only light crosses to the controller side, so the Cubix and
+this board stay electrically separate. No copper of the controller side comes within
+1.5 mm of the Cubix side on any layer, and a KiCad rule enforces 1.2 mm.
+
+- With 12 V present, the red CUBIX ON LED (D24) lights and TP15 is low. No firmware is needed.
+- With 12 V absent, Q3 adds a fourth branch to the GP27 fault ladder. Firmware reads it with
+  `SYS:CUBIX?`: `ON`, `OFF`, `OFF,UNPROVEN` or `UNKNOWN`.
+- CUBIX ON and TRIPPED lit together mean the cutoff was told to open but the Cubix still
+  has power, for example because the relay stuck.
+- **It is an indication, not permission to touch anything.** A loose sense wire also reads
+  as off. `OFF,UNPROVEN` means no 12 V has been seen since start-up. A wire that comes
+  loose later still reads `OFF`. The Cubix can have live mains or standby power with its 12 V off.
+- Put a small fuse in the sense lead, close to where it taps the Cubix. See
+  `contrib/cubix/docs/C26-Cubix-Power-Sense.md`.
+- Rev B needs firmware with `FAULT_LADDER_R_SENSE`. Older firmware reports a wiring fault
+  when the Cubix is off.
 
 ## Differences from the earlier notes
 
@@ -99,8 +121,8 @@ Pins follow `src/boards/0400Z_K80.h`, plus the cutoff heartbeat on GP26.
    and temperatures.
 2. The heartbeat on GP26 is not in the firmware. Until it is, the cutoff can
    never arm, so the expander stays off if its mains runs through the SSR.
-3. A single SSR can fail shorted, and the board cannot tell. The fault review
-   asks for an independent way to confirm that power is off.
+3. A single SSR can fail shorted. J5 can now show that the Cubix still has power,
+   but the board has no second way to switch it off.
 4. The review's hold on assembling this board has not been lifted.
 5. The watchdog keeps retrying, so pressing rearm with a dead controller can close
    the cutoff for up to about 2.5 seconds before it opens again.

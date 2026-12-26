@@ -26,8 +26,8 @@ def cli(*a):
 
 MAKERS = [("06", "UNI-ROYAL"), ("FRC", "FOJAN"), ("CC", "YAGEO"), ("TPS", "Texas Instruments"), ("SN74LVC", "UMW or Texas Instruments"),
           ("SN74", "Texas Instruments"), ("IRF", "Infineon"), ("0468", "Littelfuse"), ("TS-", "XKB Connection"), ("1715721", "Phoenix Contact"),
-          ("4705", "Molex"), ("B3B", "JST"), ("B4B", "JST"), ("BAT54S", "Nexperia"), ("BAT54A", "onsemi"), ("CDSOT", "Bourns"),
-          ("AO3", "Alpha & Omega"), ("RP2350", "Waveshare"), ("1139", "Seeed Studio"), ("Pololu", "Pololu"), ("PPTC", "Sullins")]
+          ("4705", "Molex"), ("B2B", "JST"), ("B3B", "JST"), ("B4B", "JST"), ("BAT54S", "Nexperia"), ("BAT54A", "onsemi"), ("CDSOT", "Bourns"),
+          ("AO3", "Alpha & Omega"), ("TLP290", "Toshiba"), ("RP2350", "Waveshare"), ("1139", "Seeed Studio"), ("Pololu", "Pololu"), ("PPTC", "Sullins")]
 HAND_MPN = {"J3": "PPTC091LFBN-RC", "U2": "3782"}
 FREE = {"R": "Yes: same value, 1 %, 0603", "C": "Yes: same value, size, dielectric, and equal or higher voltage",
         "C_Polarized": "Yes: 100 uF, 25 V or more, same size", "LED": "Yes: same colour and size"}

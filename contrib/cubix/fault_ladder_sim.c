@@ -35,10 +35,14 @@ void log_msg(int priority, const char *format, ...)
 	va_end(ap);
 }
 
+#ifndef FAULT_LADDER_R_SENSE
+#define FAULT_LADDER_R_SENSE 0.0f
+#endif
+
 static float level(unsigned code)
 {
 	return fault_ladder_ratio(FAULT_LADDER_R_PULLUP, FAULT_LADDER_R_BASE,
-				  FAULT_LADDER_R_BRANCH, FAULT_LADDER_R_INPUT, code);
+				  FAULT_LADDER_R_BRANCH, FAULT_LADDER_R_INPUT, FAULT_LADDER_R_SENSE, code);
 }
 
 static void tick(struct fanpico_state *s, int n)
@@ -61,13 +65,55 @@ static void check(const char *step, struct fanpico_state *s, uint8_t now, uint8_
 	}
 }
 
+/* The Cubix 12 V sense (0400Z_K80 rev B): never a fault, and a fault never
+ * hides it. */
+static void check_power(const char *step, struct fanpico_state *s, uint8_t want, uint8_t now)
+{
+	int ok = (s->cubix_power == want && s->fault_now == now);
+	printf("%s  %-52s cubix=%s\n", ok ? "ok  " : "FAIL", step, cubix_power_str(s->cubix_power));
+	if (!ok)
+		failures++;
+}
+
+static void sense_checks(void)
+{
+	struct fanpico_state s = { FAULT_LADDER_PENDING, 0, 0.0f, CUBIX_POWER_UNKNOWN };
+	const uint8_t off = FAULT_LADDER_POWER_OFF;
+
+	pin_ratio = level(off);
+	tick(&s, 3);
+	check_power("no 12 V since boot: off, but unproven", &s, CUBIX_POWER_OFF_UNPROVEN, 0);
+	pin_ratio = level(0);
+	tick(&s, 2);
+	check_power("12 V returns, 2 readings: not yet", &s, CUBIX_POWER_OFF_UNPROVEN, 0);
+	tick(&s, 1);
+	check_power("12 V returns, 3 readings: on", &s, CUBIX_POWER_ON, 0);
+	pin_ratio = level(off);
+	tick(&s, 3);
+	check_power("12 V gone after being seen: off", &s, CUBIX_POWER_OFF, 0);
+	check("power off is not a fault and is not latched", &s, 0, 0);
+	for (uint8_t f = 1; f <= 3; f++) {
+		pin_ratio = level(f | off);
+		tick(&s, 3);
+		check_power("off, with an eFuse tripped", &s, CUBIX_POWER_OFF, f);
+		pin_ratio = level(f);
+		tick(&s, 3);
+		check_power("on, with an eFuse tripped", &s, CUBIX_POWER_ON, f);
+	}
+	pin_ratio = 0.0f;
+	tick(&s, 3);
+	check_power("ladder wiring fault: unknown, never off", &s, CUBIX_POWER_UNKNOWN, FAULT_LADDER_WIRING);
+}
+
 int main(int argc, char **argv)
 {
-	struct fanpico_state s = { FAULT_LADDER_PENDING, 0, 0.0f };
+	struct fanpico_state s = { FAULT_LADDER_PENDING, 0, 0.0f, CUBIX_POWER_UNKNOWN };
 
 	(void)argv;
 	verbose = (argc > 1);
 	fault_ladder_init();
+	if (FAULT_LADDER_R_SENSE > 0.0f)
+		sense_checks();
 
 	check("boot, before any reading", &s, FAULT_LADDER_PENDING, 0);
 
@@ -133,6 +179,9 @@ int main(int argc, char **argv)
 	fault_ladder_request_clear();
 	tick(&s, 1);
 	check("repaired, all reset, clear: healthy", &s, 0, 0);
+
+	if (FAULT_LADDER_R_SENSE <= 0.0f)
+		check_power("board without the sense input: unknown", &s, CUBIX_POWER_UNKNOWN, 0);
 
 	printf("%s (%d failure%s)\n", failures ? "FAILED" : "all passed",
 	       failures, failures == 1 ? "" : "s");
