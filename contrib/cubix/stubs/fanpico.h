@@ -28,10 +28,12 @@ struct fanpico_state {
 	uint8_t fault_now;
 	uint8_t fault_latched;
 	float fault_ratio;
+	uint8_t cubix_power;
 };
 
 void fault_ladder_init();
 void fault_ladder_update(struct fanpico_state *state);
 void fault_ladder_request_clear();
 const char *fault_ladder_str(uint8_t bits, char *buf, size_t len);
+const char *cubix_power_str(uint8_t power);
 #endif

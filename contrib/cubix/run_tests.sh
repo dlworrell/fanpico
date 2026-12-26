@@ -55,6 +55,10 @@ cp "$src/fault_ladder.c" "$work/fault_ladder.c"
 $CC -std=gnu99 -Wall -Wextra -Werror -I"$work" -I"$src" -o "$work/fault_ladder_sim" \
 	"$here/fault_ladder_sim.c" "$work/fault_ladder.c"
 "$work/fault_ladder_sim" "$@"
+# again with the Cubix 12 V sense resistor of 0400Z_K80 rev B
+$CC -std=gnu99 -Wall -Wextra -Werror -DFAULT_LADDER_R_SENSE=10000.0f -I"$work" -I"$src" \
+	-o "$work/fault_ladder_sim_sense" "$here/fault_ladder_sim.c" "$work/fault_ladder.c"
+"$work/fault_ladder_sim_sense" "$@"
 
 $CC -std=c99 -Wall -Wextra -Werror -I"$src" -o "$work/pinmap_check" "$here/pinmap_check.c"
 "$work/pinmap_check"

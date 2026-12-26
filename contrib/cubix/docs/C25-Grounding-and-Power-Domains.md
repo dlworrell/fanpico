@@ -63,6 +63,8 @@ board's own ground.
 2. **No signal wire between the board and the Cubix electronics.** The
    0400Z_K80 has no motherboard fan inputs, and nothing is wired to the
    Cubix's fan headers (see the Cubix findings below).
+   - One exception since rev B: the 12 V sense lead to J5, which ends at an
+     optocoupler and never joins the board's ground (C26).
 3. **Probes insulated from the heatsinks** (Kapton or thermal epoxy,
    C15), so a K80 heatsink or bracket is never a second ground path.
    1-Wire data and its ground run together in the same cable, per card

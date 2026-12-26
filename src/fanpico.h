@@ -407,6 +407,7 @@ struct fanpico_state {
 	uint8_t fault_now;      /* debounced bits now present */
 	uint8_t fault_latched;  /* sticky until cleared, and only once gone */
 	float fault_ratio;      /* last averaged reading, fraction of VREF */
+	uint8_t cubix_power;    /* CUBIX_POWER_*, UNKNOWN on boards without the sense input */
 #endif
 #if CUBIX_K80_PROFILE
 	/* C07: when core1 last published this state; core0 stops sending OK
@@ -646,6 +647,7 @@ void fault_ladder_init();
 void fault_ladder_update(struct fanpico_state *state);
 void fault_ladder_request_clear();
 const char *fault_ladder_str(uint8_t bits, char *buf, size_t len);
+const char *cubix_power_str(uint8_t power);
 #endif
 
 /* sensors.c */
