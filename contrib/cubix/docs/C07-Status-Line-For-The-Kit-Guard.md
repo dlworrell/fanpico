@@ -33,7 +33,7 @@ Every 500 ms, core0 prints one line:
 
 | Line | When |
 |---|---|
-| `OK fans 18000,18010,18020,18030 rpm; 8 probes fresh; buses OK` | Every check passes |
+| `OK fans 23000,23010,23020,23030 rpm; 8 probes fresh; buses OK` | Every check passes |
 | `WAIT <reasons>` | A check fails during the first 15 s after boot (fans spinning up, first probe reads) |
 | `WARN <reasons>` | A check has failed for less than 3 s |
 | `FAULT <reasons>` | A check has failed for 3 s, or an eFuse fault is latched (at once, even during start-up). Latched: repeated until `SYS:FAULTS:CLEAR` or a reboot |
@@ -46,11 +46,11 @@ The checks:
 | eFuse (C13) | Any eFuse fault is latched |
 | 1-Wire buses (C16) | Any bus is not `OK` (`EMPTY`, `PARASITE`, `ERROR`, `JOINED`) |
 | Probes | Fewer than `K80_STATUS_MIN_PROBES` (1) probes bound, or a bound probe is missing from its bus, never read, or older than its vsensor `timeout` (10 s if none is set) |
-| Fans | A populated fan (`K80_STATUS_FANS`, fans 1–4) is commanded below 90%, or its tach reads below 12,000 or above 25,000 rpm |
+| Fans | A populated fan (`K80_STATUS_FANS`, fans 1–4) is commanded below 90%, or its tach reads below 15,000 or above 28,000 rpm |
 
 The thresholds are in `src/k80_status.h` and can be set per board. The
-fan limits come from the Delta FFB0412VN-00 (18,000 rpm at 100%, BOM
-FAN-01).
+fan limits come from the Delta FFB0412UHN-SP4Z (23,000 rpm +/-8% at 100%,
+12,000 at 50%), chosen on December 25, 2026 in place of the FFB0412VN-00.
 
 | File | What |
 |---|---|
@@ -161,7 +161,7 @@ of 17 caught.
 - **No hardware.** Not run on a real controller, USB port, fans, probes or
   eFuses. The glue in `fanpico.c` is compile-checked and text-checked
   only.
-- **The thresholds are first values**: 12,000 rpm minimum, 90% minimum
+- **The thresholds are first values**: 15,000 rpm minimum, 90% minimum
   duty, 3 s debounce, 15 s grace. Set them from the bench: measured fan
   speed at 100%, spin-up time, and how long the first probe read takes.
 - **The `0804D_K80` profile has one 1-Wire bus**, so it has no per-bus

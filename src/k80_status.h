@@ -58,10 +58,10 @@
 #define K80_FAN_MIN_DUTY      90      /* percent; the K80 profiles run at 100 */
 #endif
 #ifndef K80_FAN_MIN_RPM
-#define K80_FAN_MIN_RPM       12000   /* Delta FFB0412VN-00: 18,000 rpm at 100% */
+#define K80_FAN_MIN_RPM       15000   /* Delta FFB0412UHN-SP4Z: 23,000 +/-8% rpm at 100% */
 #endif
 #ifndef K80_FAN_MAX_RPM
-#define K80_FAN_MAX_RPM       25000   /* above this the tach reading is not believable */
+#define K80_FAN_MAX_RPM       28000   /* above this the tach reading is not believable */
 #endif
 #ifndef K80_STATUS_MIN_PROBES
 #define K80_STATUS_MIN_PROBES 1       /* bound 1-Wire probes required */

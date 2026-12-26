@@ -16,7 +16,7 @@ Sources (December 2026):
       182 ohm -> 7.23-9.07 A and 300 ohm -> 4.36-5.66 A over temperature,
       fast trip 210% of ILIM, default slew 7.35 V/ms at 12 V, PG pin.
   Mean Well LRS-150-12: 12.5 A, overload 110-140%, O/P-FG 1.25 kVAC.
-  Delta FFB0412VN-00: 0.75 A maximum running current.
+  Delta FFB0412UHN-SP4Z: 1.01 A maximum running current.
 
 Exit status 0 when every check passes; INFO and OPEN lines do not fail.
 """
@@ -45,7 +45,7 @@ PSU_RATED = 12.5
 PSU_OLP_MIN = PSU_RATED * 1.10
 
 # --- loads ---------------------------------------------------------------
-FAN_MAX = 0.75                       # A per fan, Delta maximum (not the start-up peak)
+FAN_MAX = 1.01                       # A per fan, Delta maximum (not the start-up peak)
 FANS = 4
 LOGIC = 0.30                         # A at 12 V: RP2350-Zero, LCD, probes, future Wi-Fi module
 FAN_CAP_UF = 10.0                    # per branch (>= 4.7 uF per Delta)
