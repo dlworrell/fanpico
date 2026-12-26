@@ -3233,6 +3233,19 @@ static int cmd_faults(const char *cmd, const char *args, int query, struct prev_
 	return 0;
 }
 
+/* SYStem:CUBIX?  ->  ON | OFF | OFF,UNPROVEN | UNKNOWN
+ * The Cubix's 12 V, seen through the optocoupler. OFF,UNPROVEN: no 12 V, and
+ * none seen since boot, so the sense wire may be loose. It reports; it does
+ * not make the Cubix safe to touch. */
+static int cmd_cubix(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (!query)
+		return 1;
+
+	printf("%s\n", cubix_power_str(st->cubix_power));
+	return 0;
+}
+
 /* SYStem:FAULTs:CLEar  ->  drop latched faults that are no longer present.
  * An active fault stays latched. */
 static int cmd_faults_clear(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
@@ -3312,6 +3325,9 @@ const struct cmd_t onewire_commands[] = {
 
 const struct cmd_t system_commands[] = {
 	{ "BOARD",     5, NULL,              cmd_board },
+#if FAULT_LADDER_SUPPORT
+	{ "CUBIX",     5, NULL,              cmd_cubix },
+#endif
 	{ "DEBUG",     5, NULL,              cmd_debug }, /* Obsolete ? */
 	{ "DISPlay",   4, display_commands,  cmd_display_type },
 	{ "ECHO",      4, NULL,              cmd_echo },

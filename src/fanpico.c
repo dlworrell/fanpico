@@ -348,6 +348,7 @@ static void clear_state(struct fanpico_state *s)
 	s->fault_now = FAULT_LADDER_PENDING;
 	s->fault_latched = 0;
 	s->fault_ratio = 0.0;
+	s->cubix_power = CUBIX_POWER_UNKNOWN;
 #endif
 }
 

@@ -16,6 +16,7 @@ SOT236 = "Package_TO_SOT_SMD:SOT-23-6"
 SMA = "Diode_SMD:D_SMA"
 BTN = "Button_Switch_SMD:SW_Push_1P1T_XKB_TS-1187A"
 XH3 = "Connector_JST:JST_XH_B3B-XH-A_1x03_P2.50mm_Vertical"
+XH2 = "Connector_JST:JST_XH_B2B-XH-A_1x02_P2.50mm_Vertical"
 XH4 = "Connector_JST:JST_XH_B4B-XH-A_1x04_P2.50mm_Vertical"
 
 RES = {  # value: (LCSC, MPN)
@@ -204,10 +205,24 @@ P("D", "LED", "RED TRIPPED", "LED_SMD:LED_0603_1608Metric", {2: "LED_TRIP", 1: "
 P("J4", "Conn_01x04", "PANEL: SSR+ SSR- REARM GND", XH4, {1: "SSR_P", 2: "SSR_N", 3: "REARM_SW_N", 4: "GND"},
   "C144395", "B4B-XH-A(LF)(SN)", b)
 
+# ---------------------------------------------------------------- Cubix power sense
+b = "CUBIX 12 V SENSE: isolated input, no copper joins J5 to this board"
+# 12 V from the Cubix, either way round, lights U35: about 5 mA through 2 k.
+P("J5", "Conn_01x02", "CUBIX 12V SENSE", XH2, {1: "CUBIX_IN_P", 2: "CUBIX_IN_N"}, "C158012", "B2B-XH-A(LF)(SN)", b)
+R("1k", "CUBIX_IN_P", "CUBIX_IN_A", b); R("1k", "CUBIX_IN_K", "CUBIX_IN_N", b)
+P("U35", "TLP290", "TLP290(GB-TP,SE", "Package_SO:SOP-4_4.4x2.6mm_P1.27mm",
+  {1: "CUBIX_IN_A", 2: "CUBIX_IN_K", 3: "GND", 4: "CUBIX_ON_N"}, "C73839", "TLP290(GB-TP,SE", b)
+R("10k", "+3V3", "CUBIX_ON_N", b); C("100nF", "CUBIX_ON_N", b)
+R("2k", "+3V3", "LED_CUBIX", b)
+P("D", "LED", "RED CUBIX ON", "LED_SMD:LED_0603_1608Metric", {2: "LED_CUBIX", 1: "CUBIX_ON_N"}, "C2286", "KT-0603R", b)
+# With the Cubix off, Q3 adds a 10 k branch to the ladder on GP27.
+R("10k", "FAULT_LADDER", "CUBIX_OFF_D", b)
+P("Q3", "Q_NMOS_GSD", "AO3400A", SOT23, {1: "CUBIX_ON_N", 2: "GND", 3: "CUBIX_OFF_D"}, "C20917", "AO3400A", b)
+
 # ---------------------------------------------------------------- misc
 b = "TEST POINTS AND MOUNTING"
 for n in ("+12V_RAW", "+12V_PROT", "+5V", "+3V3", "GND", "FLT_FAN_N", "PG_IN_N", "FLT_OW_N", "FAULT_LADDER",
-          "HEARTBEAT", "WD_RESET_N", "WD_MR_N", "FLT_LCD_N", "IMON"):
+          "HEARTBEAT", "WD_RESET_N", "WD_MR_N", "FLT_LCD_N", "IMON", "CUBIX_ON_N"):
     P("TP", "TestPoint", n, "TestPoint:TestPoint_Pad_D1.5mm", {1: n}, block=b)
 for i in range(4):
     P("H", "MountingHole", "M3", "MountingHole:MountingHole_3.2mm_M3", {}, block=b)
