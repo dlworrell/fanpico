@@ -105,7 +105,7 @@ powering equipment.
 
 ![Illustrative Cubix cooling concept animation](duct/render/cubix-concept.gif)
 
-[Silent MP4 concept preview](duct/render/cubix-concept.mp4). The supplied AI-generated
+[Open the full-resolution 720p silent MP4 (1280 × 720, 10 seconds)](duct/render/cubix-concept.mp4). The lightweight GIF above is 320 × 180; the MP4 opens on demand. The supplied AI-generated
 animation/stills are illustrative only and not evidence of a completed installation.
 The controller-case rendering is derived from the actual generated plastic STL.
 
@@ -120,8 +120,9 @@ repository paths; the duplicate case generator and duplicate .old BOM are
 represented by one active copy. New files are staged in their canonical paths.
 The Dropbox-specific manifest, README and ignore rules are replaced by this
 repository-oriented index; original Dropbox files remain unchanged.
-The supplied render stills are resized for display and the animation is
-transcoded without audio for the README.
+The supplied render stills are resized for display; the README GIF is a reduced-size
+silent preview. The linked 720p MP4 preserves the original encoded video stream
+without audio or re-encoding.
 
 ## Verification and license
 

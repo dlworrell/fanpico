@@ -21,6 +21,8 @@ with controller PCB, firmware, eight-probe support and parametric 40 mm fan duct
 
 ![Cubix cooling concept animation](contrib/cubix/duct/render/cubix-concept.gif)
 
+[Open the full-resolution 720p MP4](contrib/cubix/duct/render/cubix-concept.mp4) (silent, 10 seconds).
+
 Illustrative concept only; prototype safety and physical validation remain open.
 
 ## What is it for?
