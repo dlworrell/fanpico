@@ -11,6 +11,7 @@ typedef unsigned int uint;
 typedef uint64_t absolute_time_t;
 absolute_time_t get_absolute_time(void);
 static inline uint64_t to_us_since_boot(absolute_time_t t) { return t; }
+static inline uint32_t to_ms_since_boot(absolute_time_t t) { return (uint32_t)(t / 1000); }
 void busy_wait_us(uint64_t us);
 void busy_wait_ms(uint32_t ms);
 #endif

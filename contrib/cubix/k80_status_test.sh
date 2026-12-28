@@ -24,6 +24,12 @@ $CC -std=gnu11 -Wall -Wextra -Werror -DK80_STATUS_HOST_TEST -I"$src" \
 	-o "$w/k80_status_test" "$here/k80_status_test.c" "$src/k80_status.c"
 "$w/k80_status_test" unit
 
+# The same C07 decision drives the Rev B GPIO through the real heartbeat module.
+$CC -std=gnu11 -Wall -Wextra -Werror -DK80_STATUS_HOST_TEST -I"$src" \
+	-I"$here/stubs_pwm" -o "$w/heartbeat_test" "$here/heartbeat_0400z_test.c" \
+	"$src/k80_status.c" "$src/heartbeat_0400z.c"
+"$w/heartbeat_test"
+
 # The firmware glue the host test cannot run (fanpico.c, command.c): core0
 # sends a line every K80_STATUS_PERIOD_MS, core1 stamps its state, and
 # SYS:FAULTS:CLEAR also clears a latched FAULT line. K80 profiles only.

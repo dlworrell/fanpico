@@ -25,6 +25,9 @@ jobs:
       matrix:
         fanpico_board: ["0804", "0804D", "0401D", "0200"]
         pico_board: ["pico", "pico_w", "pico2", "pico2_w"]
+        include:
+          - fanpico_board: "0400Z_K80"
+            pico_board: "waveshare_rp2350_zero"
 
     steps:
     - name: Arm GNU Toolchain (arm-none-eabi-gcc)
@@ -85,6 +88,10 @@ jobs:
       with:
         path: main
         submodules: recursive
+
+    - name: GP26 heartbeat host regression
+      if: ${{ matrix.fanpico_board == '0400Z_K80' }}
+      run: sh main/contrib/cubix/k80_status_test.sh
 
     - name: Configure CMake
       run: cmake -S main -B ${{github.workspace}}/main/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DPICO_BOARD=${{matrix.pico_board}} -DFANPICO_BOARD=${{matrix.fanpico_board}} -Dpicotool_DIR=${{github.workspace}}/picotool/picotool

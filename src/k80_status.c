@@ -22,6 +22,7 @@ void k80_status_init(struct k80_status *s)
 
 void k80_status_clear(struct k80_status *s)
 {
+	s->healthy = false;
 	s->latched = false;
 	s->failing = false;
 	s->fault_line[0] = 0;
@@ -87,6 +88,8 @@ const char *k80_status_step(struct k80_status *s, const struct k80_inputs *in,
 	char r[K80_LINE_MAX - 8];
 	bool at_once;
 
+	/* Default off, including WAIT/WARN and latched FAULT. */
+	s->healthy = false;
 	if (s->latched) {
 		snprintf(buf, len, "%s", s->fault_line);
 		return buf;
@@ -97,6 +100,7 @@ const char *k80_status_step(struct k80_status *s, const struct k80_inputs *in,
 		int i, fans = 0;
 
 		s->failing = false;
+		s->healthy = true;
 		n = (size_t)snprintf(buf, len, "OK fans");
 		for (i = 0; i < in->n_fans && i < K80_MAX_FANS && n < len; i++)
 			if (in->populated & (1u << i))
