@@ -8,6 +8,8 @@ PCB size: 100 mm x 100 mm, 4 layers.
 KiCad's electrical and design rules, a pin-by-pin comparison of the schematic netlist
 with `tools/design.py`, and reading each chip's datasheet. See
 "What is not proven" before ordering or connecting anything.
+For a comparison with the other Fanpico boards and the grounding/PPP design
+rationale, see the [main project README](../../README.md).
 
 ![PCB render](board.png)
 
@@ -119,8 +121,12 @@ this board stay electrically separate. No copper of the controller side comes wi
 
 1. Nothing here has been measured, including fan start-up current, trip points
    and temperatures.
-2. The heartbeat on GP26 is not in the firmware. Until it is, the cutoff can
-   never arm, so the expander stays off if its mains runs through the SSR.
+2. Donovan's GP26 10 Hz heartbeat source is now present in
+   [src/heartbeat_0400z.c](../../src/heartbeat_0400z.c) and
+   [src/heartbeat_0400z.h](../../src/heartbeat_0400z.h). At this baseline it
+   is not referenced by the controller CMake target or polling loop. Target
+   build integration, the health predicate and watchdog behavior need
+   verification before the cutoff may be relied upon.
 3. A single SSR can fail shorted. J5 can now show that the Cubix still has power,
    but the board has no second way to switch it off.
 4. The review's hold on assembling this board has not been lifted.
