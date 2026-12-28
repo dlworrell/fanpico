@@ -12,10 +12,189 @@ Fanpico is a smart PWM (PC) fan controller based around [Raspberry Pi Pico](http
 [![FanPico-0804D](images/fanpico-0804D-v1.3-small.jpg)](images/fanpico-0804D-v1.3-large.jpg?raw=true)
 [![FanPico-0401D](images/fanpico-0401D-small.jpg)](images/fanpico-0401D-large.jpg?raw=true)
 
-## Cubix / Tesla K80 cooling project (draft)
+## FANPICO-0400Z_K80 — Cubix / Tesla K80 cooling controller (Rev B prototype)
 
-The **0400Z_K80 Rev B** contribution adapts Fanpico to the four-card Cubix Xpander,
-with controller PCB, firmware, eight-probe support and parametric 40 mm fan ducts.
+This fork extends the original Fanpico project with a purpose-built controller
+for four passive NVIDIA Tesla K80 accelerator cards in a Cubix Xpander Desktop
+Elite. Rather than imitate a motherboard fan controller, the **0400Z_K80** is
+designed as a standalone cooling subsystem. The board uses the Waveshare
+**RP2350-Zero** and a separate Seeed XIAO ESP32-C3 Wi-Fi module.
+
+![FANPICO-0400Z_K80 Rev B PCB render](boards/fanpico-0400Z_K80/board.png)
+
+*Rev B KiCad board render, not a photographed or qualified production PCB.
+The original Fanpico models and firmware profiles remain available.*
+
+### Why a new board?
+
+The stock 0401D has four fan outputs and one motherboard input; the 0804D
+has eight fan outputs and four motherboard inputs. Both use the full-size
+Raspberry Pi Pico footprint. The Cubix application needs one high-static-pressure
+40 mm PWM fan per K80, two temperature probes per card and no motherboard
+fan interface. The smaller RP2350-Zero exposes a different set of GPIOs:
+this is a new PCB and firmware profile, not a drop-in replacement.
+
+- **Four dedicated fan channels**, each with a direct tachometer input,
+  branch eFuse and PWM interface, powered from an independent 12 V fan rail.
+- **Four independent 1-Wire buses**, one per K80, for up to eight digital
+  DS18B20 probes (two intended per card). Separate buses limit the effect
+  of a fault on one card's probe harness.
+- **Dedicated SPI LCD** for local status; stock analog thermistor and
+  I²C/OLED interfaces are not fitted.
+- **100 × 100 mm, four-layer Rev B PCB**, 2 oz finished outer and 1 oz inner
+  copper, input eFuse, per-fan protection and isolated Cubix power sensing.
+  The factory Cubix chassis fan remains on the Cubix.
+- **Cooling-specific firmware:** the K80 profile starts fans at full speed,
+  monitors tach, temperature buses and eFuse flags, and reports status
+  independently of the host operating system.
+
+The earlier 0804D_K80 is a firmware adaptation for Pico 2 on the 0804D layout;
+it retains eight outputs, four inputs and the tach multiplexer, with a dedicated
+1-Wire bus on GP28 and the GP27 fault ladder. The 0400Z_K80 is the dedicated
+four-card carrier.
+
+### Why Wi-Fi and PPP instead of a permanent host cable?
+
+The Mac Pro and Cubix already share a ground reference through the PCIe
+expansion connection and protective earth. The separate 12 V controller
+supply is intended to float relative to that system. Fans, probes, LCD,
+logic and Wi-Fi module share the **controller's local ground**.
+
+A permanent USB or other conductive host link introduces a ground reference.
+If the controller were also bonded to the Cubix chassis, or an unintended
+bond through a fan frame or probe mount existed, that would close a second
+return path. The design therefore uses Wi-Fi in normal operation, with USB
+reserved for controlled setup or bench testing. It leaves the original
+Mac–Cubix protective earth and PCIe grounding intact. A suitable floating
+supply and isolated probe/fan mounting must be verified in hardware; Wi-Fi
+alone does not establish electrical isolation. Rev B J5 senses Cubix 12 V
+through an optocoupler without intentionally bonding the ground planes.
+
+```text
+ Mac Pro 5,1  <====== PCIe expansion link ======> Cubix / four K80s
+   |                                                  |
+   +------ existing host/chassis ground system -------+
+                                                      :
+                           Rev B J5 optically isolated sense
+                                                      :
+ Wi-Fi network ~~~ ESP32-C3 <--- UART/PPP ---> RP2350-Zero
+                       |                           |
+                       +-- local controller ground+
+                                                   +-- four fans
+                                                   +-- four probe buses
+                                                   +-- local LCD
+                      Independent floating 12 V supply
+```
+
+The RP2350-Zero has no onboard Wi-Fi radio. The ESP32-C3 provides Wi-Fi
+station connectivity, PPP server, outbound NAT and restricted inbound
+forwarding. The local UART carries PPP at 460800 baud; the RP2350 runs
+the lwIP PPP client. GP28 TX connects to the module's RX (XIAO D7 / GPIO20),
+and GP29 RX to its TX (D6 / GPIO21); both modules are on the controller's
+local ground. This gives the controller an IP connection without
+a host USB tether or host-side driver. HTTPS status and key-only SSH
+terminate on the RP2350; the module forwards allowed traffic and does not
+hold its TLS/SSH private keys. MQTT is publish-only over TLS. The netlink
+profile excludes plain HTTP, Telnet and SNMP. These are firmware design
+properties and host-test evidence, not a security certification or measured
+wireless reliability guarantee.
+
+Read [C18: PPP link](contrib/cubix/docs/C18-Wi-Fi-Module-Link.md),
+[C19: network service policy](contrib/cubix/docs/C19-Secure-Services-Over-Netlink.md),
+[C25: grounding and power domains](contrib/cubix/docs/C25-Grounding-and-Power-Domains.md),
+[C26: isolated power sense](contrib/cubix/docs/C26-Cubix-Power-Sense.md)
+and [ESP32-C3 firmware](contrib/cubix/wifi_module/README.md).
+
+### Pinout comparison
+
+These are **GPIO numbers**, not physical module pin numbers. The stock
+profiles use the full-size Pico GPIO allocation; the Zero uses only its
+edge header (GP0–GP15 and GP26–GP29). GP16 is the onboard WS2812 LED and
+GP17–GP25 underside pads are not used. The profiles are not pin-compatible.
+
+| Function | Stock 0401D | Stock 0804D | 0400Z_K80 Rev B |
+|---|---|---|---|
+| Fan PWM (fan order) | GP4–7 | GP4–11 | GP0–3 (PWM0A/B, PWM1A/B) |
+| Fan tach (fan order) | GP18–21 direct | GP26 multiplexer; selectors GP22/21/20 | GP4, GP5, GP10, GP11 direct |
+| Motherboard PWM inputs | GP13 | GP13/15/17/19 | None |
+| Motherboard tach outputs | GP16 | GP12/14/16/18 | None |
+| External analog temperature | GP27/28 | GP27/28 | None; these GPIOs have other roles |
+| 1-Wire | GP15, one bus | GP0, shared with serial | GP12/13/14/15, four buses |
+| LCD SCK / MOSI | GP10 / GP11 | GP2 / GP3, shared | GP6 / GP7, dedicated SPI0 |
+| LCD DC / CS | GP8 / GP9 | GP0 / GP1 | GP8 / GP9 |
+| LCD reset | GP12 | No dedicated GPIO | No dedicated GPIO |
+| I²C SDA / SCL | GP2 / GP3 | GP2 / GP3 | Not fitted |
+| TTL console UART TX / RX | GP0 / GP1 | GP0 / GP1 | No external TTL console; USB for setup |
+| Board status LED | GP25 | GP25 | GP16 onboard WS2812 (not driven by current firmware) |
+| Independent watchdog heartbeat | — | — | GP26 reserved for hardware watchdog |
+| eFuse fault and Cubix sense | — | — | GP27 (ADC1), shared fault ladder |
+| Dedicated Wi-Fi PPP UART | — | — | GP28 TX / GP29 RX, UART0 |
+
+#### Rev B connector map
+
+| Connector | Role |
+|---|---|
+| J1 | Independent 12 V input |
+| J11–J14 | Four fan channels: ground, 12 V, tach, PWM |
+| J21–J24 | Four independent 1-Wire buses: ground, data, 3.3 V |
+| J3 | 2.8-inch SPI LCD interface |
+| J4 | Independent cutoff interface and rearm control |
+| J5 | Optically isolated Cubix 12 V sense (indication only) |
+| U4 / U5 | RP2350-Zero controller / ESP32-C3 Wi-Fi bridge |
+
+Source of truth: [0400Z_K80](src/boards/0400Z_K80.h),
+[0401D](src/boards/0401D.h), [0804D](src/boards/0804D.h),
+[0804D_K80](src/boards/0804D_K80.h) and the
+[Rev B board documentation and schematic](boards/fanpico-0400Z_K80/README.md).
+
+### The two heartbeat mechanisms
+
+The system has two distinct heartbeat paths:
+
+- **Host software guard (C07):** firmware emits a status line every 500 ms
+  (`OK`, `WAIT`, `WARN`, latched `FAULT`) based on core liveness, fan RPM,
+  eFuse, bus and bound-probe checks. The existing llm.asm guard expects the
+  USB serial stream; this is useful during controlled bring-up, not a
+  replacement for an independent cutoff. The current minimum bound probe
+  count is one, so an `OK` line alone cannot prove all eight intended
+  probes are bound, fresh and correctly assigned. Acceptance must check
+  both probes on every card.
+- **Hardware watchdog (GP26 / SAFE-01):** Donovan's
+  [heartbeat implementation](src/heartbeat_0400z.c) and
+  [header](src/heartbeat_0400z.h) provide a firmware-driven 10 Hz square wave (50 ms half-period) and hold
+  the output low when the supplied health condition is false. This uses
+  the RP2350's existing timebase, not a separate free-running oscillator;
+  continued pulses must depend on healthy firmware execution. Rev B
+  reserves GP26 for the external hardware watchdog. These source files
+  are present in the merged source tree.
+  On the current merged baseline, the firmware CMake target and main
+  polling loop do not yet reference the module. The build integration
+  and final health predicate need to be recovered or completed and tested
+  on the target, followed by independent fault-to-shutdown qualification. J5 provides isolated Cubix power indication but cannot
+  open a stuck relay.
+
+See [C06: PWM from power-on](contrib/cubix/docs/C06-Full-Speed-From-Power-On.md),
+[C07: host status](contrib/cubix/docs/C07-Status-Line-For-The-Kit-Guard.md)
+and [Rev B limitations](boards/fanpico-0400Z_K80/README.md#what-is-not-proven).
+
+**Prototype, not a production release.** The PCB and ducts have not been
+physically qualified. A controller fault, loss of a fan or probe, or a
+stuck cutoff must not leave a loaded K80 system without independent
+protection. A successful host test or CAD export is not electrical,
+thermal or mechanical acceptance. SAFE-01 and the physical verification
+gates remain open.
+
+### Build, manufacturing and enclosure files
+
+The dedicated build profile is:
+
+```sh
+cmake -S . -B build-k80 -DPICO_BOARD=waveshare_rp2350_zero -DFANPICO_BOARD=0400Z_K80
+cmake --build build-k80
+```
+
+Build the Wi-Fi module separately with ESP-IDF v5.4. This is a prototype
+build, not a release UF2 or authorization to flash or power the system.
 
 [Unified build plans, firmware, KiCad/Gerbers, BOMs and enclosure sources](contrib/cubix/UNIFIED_BUILD.md).
 
@@ -150,11 +329,12 @@ Currently following models are available:
 |[FANPICO-0804](boards/fanpico-0804/)|8|4|2|N|First publicly available board (reference design).|
 |[FANPICO-0804D](boards/fanpico-0804D/)|8|4|2|Y|Support for OLED (128x64 or 128x128) displays|
 |[FANPICO-0401D](boards/fanpico-0401D/)|4|1|2|Y|Adds QWIIC and 1-Wire connectors.|
-|[FANPICO-0200](boards/fanpico-0200/)|2|0|2|Y|OLED display supported via QWIIC connector. PCB under development.
+|[FANPICO-0200](boards/fanpico-0200/)|2|0|2|Y|OLED display supported via QWIIC connector. PCB under development.|
+|[FANPICO-0400Z_K80 Rev B](boards/fanpico-0400Z_K80/)|4|0|8 digital (4 buses)|Y (SPI LCD)|RP2350-Zero and ESP32-C3 PPP bridge; Cubix prototype.|
 
-(all boards have one additional 'on-board' temperature sensor on the RP2040 MCU itself)
+(Stock models have two external analog temperature sensor inputs and one additional internal MCU temperature sensor; the 0400Z_K80 uses digital 1-Wire probes and the RP2350 internal sensor.)
 
-Models ending with "D" have connector to attach OLED display module to see 'real-time' status of fans and temperatures.
+Stock models ending with "D" support OLED status displays. The 0400Z_K80 Rev B uses a dedicated SPI LCD instead.
 
 
 OLED panel directly mounted on the PCB:
