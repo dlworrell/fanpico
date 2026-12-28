@@ -7,6 +7,11 @@ built into hardware.** The controller board's KiCad files are in
 project's electrical fault review; an independent power cutoff (SAFE-01)
 is still required.
 
+## Unified publication
+
+See the [unified build plans, PCBWay files, firmware, BOMs and CAD renderings](UNIFIED_BUILD.md).
+The added heartbeat source is a prototype only; no safety qualification is claimed.
+
 ## Board profiles
 
 | Profile | Board | Build |

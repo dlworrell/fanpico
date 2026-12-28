@@ -1,0 +1,25 @@
+Subsystem,Item_ID,RefDes_or_Code,Qty,Manufacturer,MPN_or_Spec,Grade_Tier,Description,Est_Unit_USD,Est_Ext_USD,Notes
+PCBA_FAB,PCB-01,PCB_REV_B,5,Custom (Hi-Rel US),0400Z_K80-RevB-HIREL,IPC-6012 Class 3 / High-Tg,"100x100x1.6mm 4L FR-4 High-Tg, 2oz outer / 1oz inner Cu, ENIG, Red mask",32.00,160.00,Verify via annular rings for strict Class 3
+PCBA_FAB,PCB-02,PCBA_ASSY,1,US Hi-Rel CM,J-STD-001-CLASS3-COAT,J-STD-001 + IPC-A-610 C3,"SMT+THT pilot, X-ray U1 & U11-U14, MIL-I-46058C conformal coat (mask J5/U35)",240.00,240.00,"27-step bench test, no firmware flashed"
+MODULES,BOM-020,U4,1,Waveshare,RP2350-Zero,COTS+ (Staked),"RP2350-Zero MCU on 2.54mm headers; stake with MIL-A-46146 RTV",4.50,4.50,No QML drop-in
+MODULES,BOM-021,U5,1,Seeed Studio,113991054,COTS+ (Staked),"XIAO ESP32-C3 Wi-Fi/BLE on 2.54mm headers; pack antenna loose",5.50,5.50,No QML drop-in
+MODULES,BOM-018,U2,1,Pololu,3782,COTS+ (Staked),"D36V28F5 5V 3.2A buck regulator; U3 stays DNP",14.95,14.95,No QML drop-in
+MODULES,DSP-01,J3_LCD,1,LCDWiki,MSP2806,COTS,"2.8-inch 320x240 SPI TFT LCD (ILI9341, 3.3V)",14.00,14.00,Verify lens clearance
+PCBA_BOM,BOM-008,U1,1,Texas Instruments,TPS259824ONRGER,COTS (Strict MPN),"12V input eFuse breaker (latch-off, 16.9V OVP)",3.40,3.40,X-ray split thermal pads
+PCBA_BOM,BOM-024,U11-U14,4,Texas Instruments,TPS259540DSGR,COTS (Strict MPN),Per-fan 1.50A latch-off eFuse,1.35,5.40,X-ray WSON-8
+PCBA_BOM,BOM-034,"U21-U24,U26,U34",6,Texas Instruments,TPS2553QDBVRQ1 (verify -1),AEC-Q100 Grade 1,Current-limited load switches (confirm latch-off suffix),1.25,7.50,Check datasheet suffix
+PCBA_BOM,BOM-045,U31,1,Texas Instruments,TPS3823A-33QDBVRQ1,AEC-Q100 Grade 1,Watchdog timer (WDI on GP26),1.40,1.40,Drop-in SOT-23-5
+PCBA_BOM,BOM-022,U6,1,Texas Instruments,SN74AHCT126QPWREP,TI-EP / AEC-Q100,Quad 5V PWM buffer,0.95,0.95,Enhanced product
+PCBA_BOM,BOM-047,U32,1,Texas Instruments,SN74HC74QDRQ1,AEC-Q100 Grade 1,Dual D flip-flop latch,0.75,0.75,Automotive/Hi-Rel
+PCBA_BOM,BOM-048,U33,1,Texas Instruments,SN74LVC1G17QDBVRQ1,AEC-Q100 Grade 1,Schmitt trigger buffer,0.55,0.55,Automotive/Hi-Rel
+PCBA_BOM,BOM-002,Q1,1,Infineon,IRF4905STRLPBF,COTS (Strict MPN),Reverse-polarity P-FET,2.10,2.10,Verify with CM
+PCBA_BOM,BOM-049,Q2-Q3,2,Alpha & Omega,AO3400A,COTS (Strict MPN),N-FET SSR & sense drivers,0.18,0.36,Verify with CM
+PCBA_BOM,BOM-054,U35,1,Toshiba,"TLP290(GB-TP,SE",COTS (Strict MPN),Isolated optocoupler (J5 sense),0.45,0.45,Keep creepage clean
+PCBA_PASSIVES,MIL-R-01,R1-R71,59,Vishay Dale,MIL-PRF-55342 / CRCW0603,MIL-PRF / AEC-Q200,"0603 1% (0.1% on R4, R17/23/29/35) precision resistors",0.14,8.26,Tight TCR for eFuse limits
+PCBA_PASSIVES,MIL-C-01,C1-C49,49,KEMET / Vishay,MIL-PRF-55681 / M55365,MIL-PRF / Hi-Rel,X7R/C0G MLCC + solid polymer/tantalum bulk caps,0.25,12.25,Eliminates X5R droop
+PCBA_DISCRETE,MIL-D-01,"D1,D2,D21",3,Microchip,JANTX1N4148-1 / SMBJ15CA-HRA,MIL-PRF-19500 JANTX,Screened diodes & TVS,1.80,5.40,100% burn-in screened
+COOLING,FAN-01,FAN1-4 + SPARE,5,Delta,FFB0412VN-00,Industrial + Burn-In,40x40x28mm 4-wire PWM fans; 24h burn-in,20.50,102.50,No mil equivalent
+COOLING,TMP-01,TEMP1-8 + SPARES,10,Analog Devices,DS18B20+,Authorized + Bath Screen,TO-92 1-Wire sensors; thermal-bath screen,4.50,45.00,Bond with MIL-A-46146 RTV
+POWER_SAFE,PWR-03,EXT_12V_PSU,1,Mean Well,LRS-150-12,Floating + Encl.,Floating 12V 12.5A supply in insulated box,59.00,59.00,Verify DC- isolated from earth
+POWER_SAFE,SAFE-01,CUBIX_CUTOFF_SSR,1,Crydom / Sensata,D1D12,Industrial/Panel,Opto-isolated DC SSR + rearm switch,48.00,48.00,Qualified review required
+MECH_3DP,PRINT-01,DUCTS_SLEEVES_CASE,1,US SLS / CNC,PA12 + 6061-T6,Mil-Spec Fasteners,"4 J-ducts, 4 sleeves, case + MS/NAS & PEEK hardware",287.00,287.00,Use AS22759 Tefzel wire
