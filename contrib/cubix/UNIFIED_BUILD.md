@@ -37,7 +37,18 @@ bash contrib/cubix/policy_check.sh build-k80/fanpico.elf
 No flashing procedure is implied by a successful compile. For the bridge, run
 `idf.py build` within `contrib/cubix/wifi_module` after activating ESP-IDF.
 
-For CAD, install build123d in an isolated environment. From the repo root:
+For CAD, recreate the verified Python 3.12 Linux environment from the [pinned
+CAD dependencies](requirements-cad.lock.txt). In particular build123d 0.13.0
+and OCP 8.0.1.2.0 are compatible with the original Open CASCADE 8.0 exports.
+Do not use build123d 0.10.0 for these models. From the repo root:
+
+```sh
+python3.12 -m venv .venv-cad
+. .venv-cad/bin/activate
+python -m pip install -r contrib/cubix/requirements-cad.lock.txt
+```
+
+Then run:
 
 ```sh
 python boards/fanpico-0400Z_K80/tools/gen_case_unified.py --variant plastic --out-dir out_case
@@ -46,16 +57,43 @@ python boards/fanpico-0400Z_K80/tools/gen_case_unified.py --variant metal --out-
 python contrib/cubix/duct/source/duct_standalone.py --out-dir out_duct
 ```
 
-The standalone duct exporter eliminates the mandatory external `cad` helper,
-but on build123d 0.10.0 it exports the two halves and then fails when generating
-the guide vane (ShapeList/Solid intersection TypeError). Keep the existing
-Rev 2 STEP/STL exports unchanged; do not substitute the partial regenerated
-output. The case generator exported STEP/STL for all three variants with
-build123d 0.10.0; successful export does not establish geometry tolerances,
-fit, isolation, airflow or strength. A vertical ray through the center of each
-exported bottom STL intersects no triangles: the intended closed floor is absent
-in these exports. Keep the case design on hold for correction and geometric
-verification before printing.
+### CAD verification
+
+The 27 shared geometry functions in the original helper-based duct and the
+standalone source are identical (11,519 characters after trimming the surrounding
+entry-point whitespace). The standalone source adds an optional helper import
+and STEP/STL export CLI, not a geometry change.
+
+An earlier check used build123d 0.10.0 with cadquery-ocp 7.8.1.1.post1. It
+failed the guide-vane Boolean operation and produced open-center case bottoms.
+Those failures are **runtime compatibility failures**, not defects in the
+original geometry. The original STEP header names Open CASCADE 8.0.
+[Upstream release notes](https://github.com/build123d/build123d/releases/tag/v0.12.0)
+document the revised nested Locations placement behavior; [v0.13.0](https://github.com/build123d/build123d/releases/tag/v0.13.0)
+moves the kernel to OCP 8.
+
+In a separate Python 3.12 environment using build123d 0.13.0 and
+cadquery-ocp-novtk/cadquery-ocp-proxy 8.0.1.2.0, both original scripts were
+run **without source changes**:
+
+- All six duct parts exported STEP and STL. All STEP files reimport as one
+  valid solid. Volumes match the original exports to five decimal places
+  in cubic millimetres and bounding-box dimensions to four decimal places
+  in millimetres. This is dimensional/volume parity, not a full surface
+  equivalence proof. Original Rev 2 export files remain unchanged.
+- All three enclosure variants exported bottom, lid and assembly STEP
+  plus bottom and lid STL. Each bottom has a 3.2 mm central floor
+  (vertical ray intersections at z=0 and z=3.2). All STEP files reimport
+  as valid; the metal lid and assembly each contain three solids, which
+  require assembly/printability review. No fit, isolation, airflow or
+  strength qualification follows from CAD export.
+- A minimal nested-sketch placement reproducer gives 180 mm³ with
+  build123d 0.10.0 and the expected 308 mm³ with 0.13.0. This confirms
+  the case-floor difference is library behavior.
+
+The enclosure and duct are still prototypes; test fit, mechanical and
+electrical clearances, thermal behavior and SAFE-01 before fabricating or
+powering equipment.
 
 ## Illustrations
 
