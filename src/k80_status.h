@@ -93,6 +93,7 @@ struct k80_inputs {
 };
 
 struct k80_status {
+	bool healthy; /* true only after the latest complete OK evaluation */
 	bool latched;
 	bool failing;
 	uint32_t failing_since_ms;

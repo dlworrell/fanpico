@@ -45,6 +45,9 @@
 #include "psram.h"
 #if CUBIX_K80_PROFILE
 #include "k80_status.h"
+#if defined(HEARTBEAT_PIN_RESERVED)
+#include "heartbeat_0400z.h"
+#endif
 #endif
 
 
@@ -657,6 +660,10 @@ int main()
 	memset(&network_state, 0, sizeof(network_state));
 #endif
 
+	/* Start with the independent cutoff heartbeat disabled. */
+#if CUBIX_K80_PROFILE && defined(HEARTBEAT_PIN_RESERVED)
+	k80_heartbeat_init();
+#endif
 	/* Initialize MCU and other hardware... */
 	if (get_debug_level() >= 2)
 		print_mallinfo();
@@ -752,6 +759,13 @@ int main()
 #if CUBIX_K80_PROFILE
 		if (time_passed(&t_k80_status, K80_STATUS_PERIOD_MS))
 			k80_status_send();   /* C07 */
+#if defined(HEARTBEAT_PIN_RESERVED)
+		/* GP26 is another recipient of the existing C07 health decision.
+		 * An unread/invalid GP27 ladder also keeps the output disabled.
+		 * Poll from core0, not a free-running PWM/timer, so a stalled
+		 * loop cannot keep the independent watchdog alive. */
+		k80_heartbeat_poll(k80_st.healthy && fanpico_state->fault_now == 0);
+#endif
 #endif
 
 		/* Process any (user) input */
