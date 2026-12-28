@@ -26,7 +26,9 @@
 #include "log.h"
 #include <time.h>
 #include "pico/mutex.h"
-#ifdef LIB_PICO_CYW43_ARCH
+#if defined(LIB_PICO_CYW43_ARCH) || NETLINK_PPP
+/* NETLINK_PPP (CUBIX 0400Z_K80): network services over the PPP link to an
+ * external Wi-Fi module; see network_netlink.c */
 #define WIFI_SUPPORT 1
 #include "lwip/ip_addr.h"
 #include "lwip/apps/sntp.h"
@@ -34,6 +36,16 @@
 
 #ifndef FANPICO_MODEL
 #error unknown board model
+#endif
+
+#ifndef FAULT_LADDER_SUPPORT
+#define FAULT_LADDER_SUPPORT 0
+#endif
+#ifndef ONEWIRE_BUS_COUNT
+#define ONEWIRE_BUS_COUNT 1  /* >1: one 1-Wire bus per pin (onewire_multi.c) */
+#endif
+#if FAULT_LADDER_SUPPORT
+#include "fault_ladder_decode.h"
 #endif
 
 #define FAN_MAX_COUNT     8   /* Max number of Fan outputs on the board */
@@ -390,6 +402,18 @@ struct fanpico_state {
 	float fan_duty_prev[FAN_MAX_COUNT];
 	float mbfan_freq[MBFAN_MAX_COUNT];
 	float mbfan_freq_prev[MBFAN_MAX_COUNT];
+#if FAULT_LADDER_SUPPORT
+	/* CUBIX K80 eFuse fault ladder (FAULT_LADDER_* bits) */
+	uint8_t fault_now;      /* debounced bits now present */
+	uint8_t fault_latched;  /* sticky until cleared, and only once gone */
+	float fault_ratio;      /* last averaged reading, fraction of VREF */
+	uint8_t cubix_power;    /* CUBIX_POWER_*, UNKNOWN on boards without the sense input */
+#endif
+#if CUBIX_K80_PROFILE
+	/* C07: when core1 last published this state; core0 stops sending OK
+	   if it gets old (core1 stalled) */
+	absolute_time_t k80_core1_time;
+#endif
 };
 
 /* Memory structure that persists over soft resets */
@@ -522,6 +546,9 @@ void sshserver_who();
 /* ssh_util.c */
 void ssh_list_pkeys();
 int ssh_create_pkey(const char* args);
+#if NETLINK_PPP
+int ssh_ensure_host_keys(void);
+#endif
 int ssh_delete_pkey(const char* args);
 int ssh_get_pkey(int index, char** buf_ptr, uint32_t* buf_size_ptr, const char** name_ptr);
 #if WIFI_SUPPORT
@@ -535,10 +562,23 @@ void fanpico_snmp_startup_trap(bool warmstart);
 
 #endif
 
-/* onewire.c */
+/* onewire.c, or onewire_multi.c when ONEWIRE_BUS_COUNT > 1 */
 void setup_onewire_bus();
 int onewire_read_temps(struct fanpico_config *config, struct fanpico_state *state);
 uint64_t onewire_address(uint sensor);
+#if ONEWIRE_BUS_COUNT > 1
+enum onewire_bus_status {
+	ONEWIRE_BUS_OFF = 0,     /* not initialized */
+	ONEWIRE_BUS_OK = 1,
+	ONEWIRE_BUS_EMPTY = 2,   /* no presence pulse: open, shorted or unplugged */
+	ONEWIRE_BUS_PARASITE = 3,/* a device wants parasite power (probes must be 3-wire) */
+	ONEWIRE_BUS_ERROR = 4,   /* a command failed */
+	ONEWIRE_BUS_JOINED = 5,  /* same probe seen on another bus */
+};
+int onewire_slot_of(uint64_t addr);
+int onewire_bus_info(uint bus, int *pin, uint *status, uint *found, uint32_t *failures);
+const char *onewire_bus_status_str(uint status);
+#endif
 
 /* i2c.c */
 void scan_i2c_bus();
@@ -550,6 +590,30 @@ int i2c_read_temps(struct fanpico_config *config);
 int read_pem_file(char *buf, uint32_t size, uint32_t timeout, bool append);
 #ifdef WIFI_SUPPORT
 struct altcp_tls_config* tls_server_config();
+#if NETLINK_PPP
+/* MQTT broker CA certificate, PEM (CUBIX K80, C22) */
+#define MQTT_CA_FILE "mqtt-ca.pem"
+/* tls_cert.c (CUBIX K80, C20) */
+int tls_ensure_server_cert(void);
+int tls_check_pair(void);
+int tls_print_csr(void);
+int tls_print_status(void);
+int tls_check_ca_pem(const char *pem);
+/* tls_renew.c (CUBIX K80, C23) */
+#define TLS_RENEW_ROOT_FILE "stepca-root.pem"
+struct altcp_tls_config *tls_renew_server_config(void);
+void tls_renew_init(void);
+void tls_renew_poll(void);
+void tls_renew_now(void);
+void tls_renew_get(unsigned *renewals, unsigned *failures, const char **serial);
+void tls_renew_get_c24(unsigned *by_token, unsigned *saves, const char **last_err);
+char *tls_renew_token(void);
+int tls_renew_install_chain(const char *pem);
+int tls_renew_handle_response(const char *resp, size_t len);
+int tls_renew_print_status(void);
+int tls_renew_set_server(const char *arg);
+int tls_renew_print_server(void);
+#endif
 #endif
 
 /* pwm.c */
@@ -562,6 +626,13 @@ float get_pwm_duty_cycle(uint fan);
 void get_pwm_duty_cycles(const struct fanpico_config *config);
 double pwm_map(const struct pwm_map *map, double val);
 double calculate_pwm_duty(struct fanpico_state *state, const struct fanpico_config *config, int i);
+#if CUBIX_K80_PROFILE
+/* C06: fan duty from power-on until the first update_outputs() */
+#define FAN_BOOT_DUTY 100.0f
+void boot_pwm_outputs();
+/* C07: status line for the test kit's guard (fanpico.c, k80_status.c) */
+void k80_status_request_clear();
+#endif
 
 /* filters.c */
 int str2filter(const char *s);
@@ -569,6 +640,15 @@ const char* filter2str(enum signal_filter_types source);
 void* filter_parse_args(enum signal_filter_types filter, char *args);
 char* filter_print_args(enum signal_filter_types filter, void *ctx);
 float filter(enum signal_filter_types filter, void *ctx, float input);
+
+#if FAULT_LADDER_SUPPORT
+/* fault_ladder.c */
+void fault_ladder_init();
+void fault_ladder_update(struct fanpico_state *state);
+void fault_ladder_request_clear();
+const char *fault_ladder_str(uint8_t bits, char *buf, size_t len);
+const char *cubix_power_str(uint8_t power);
+#endif
 
 /* sensors.c */
 double get_temperature(uint8_t input, const struct fanpico_config *config);

@@ -28,7 +28,7 @@
 
 #include "fanpico.h"
 
-
+#if ONEWIRE_BUS_COUNT <= 1  /* several buses: see onewire_multi.c */
 
 typedef struct onewire_state_t {
 	pico_1wire_t *ctx;
@@ -173,3 +173,5 @@ void setup_onewire_bus()
 		onewire_scan_bus();
 	}
 }
+
+#endif /* ONEWIRE_BUS_COUNT <= 1 */

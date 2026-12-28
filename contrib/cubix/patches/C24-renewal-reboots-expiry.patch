@@ -1,0 +1,863 @@
+From 1641f48924864577c269079d7d80ff5d281a84c0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 18:58:40 +0000
+Subject: [PATCH] CUBIX K80 C24: renewal survives reboots and outages
+
+Netlink build (0400Z_K80) only. C23 kept renewed certificates in RAM,
+so a controller off for longer than one certificate lifetime could not
+renew again. Both fixes:
+
+- Each renewed chain is saved to flash (cert.pem) from the poll loop,
+  outside lwIP callbacks and the lwIP lock; after a reboot the latest
+  certificate is served from the first handshake.
+- An expired certificate (clock set by SNTP) is renewed with a token, as
+  `step ca renew` does: a JWT signed ES256 with the same key, the chain
+  in its x5cInsecure header, iss step-ca-client/1.0, sub = the
+  certificate's CN, aud https://<server>/1.0/renew, 5 minutes, random
+  jti. Needs step-ca's allowRenewalAfterExpiry. Still renew-only. The
+  rules were taken from step-ca v0.30.2's AuthorizeRenewToken and
+  go.step.sm/crypto's ParseX5cInsecure.
+
+Test (renew_test/, four phases against a real step-ca v0.30.2): C23
+checks plus every renewal saved (23/23); a new start on the same flash
+serves the saved certificate and renews it (4/4); an expired
+certificate's token refused while step-ca disallows it, nothing changed
+(2/2); after restarting step-ca with allowRenewalAfterExpiry, renewed
+with a token, served and saved, and OpenSSL confirms it is valid again
+(3/3 + 1). Mutations: wrong iss, aud or sub, or a DER signature, 4
+failures each (step-ca names the broken check); no save 8; mutual TLS
+when expired 6.
+
+run_tests.sh exits 0 (163 ok). 0400Z_K80 builds without warnings from
+Fanpico code (+2,040 text, +24 bss); stock Pico 2 W and Pico 2 objects
+identical in code to upstream (552 and 148); policy check passes. Not
+run on hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J5U3mq5doTkYEitckSgG6K
+---
+ contrib/cubix/README.md                       |   1 +
+ .../docs/C24-Renewal-Reboots-and-Expiry.md    | 138 +++++++++
+ contrib/cubix/renew_test/renew_test.c         |  94 ++++++-
+ contrib/cubix/renew_test/run.sh               |  58 +++-
+ contrib/cubix/renew_test/stubs/fanpico.h      |   2 +
+ contrib/cubix/run_tests.sh                    |   6 +-
+ src/fanpico.h                                 |   2 +
+ src/tls_renew.c                               | 266 ++++++++++++++++--
+ 8 files changed, 533 insertions(+), 34 deletions(-)
+ create mode 100644 contrib/cubix/docs/C24-Renewal-Reboots-and-Expiry.md
+
+diff --git a/contrib/cubix/README.md b/contrib/cubix/README.md
+index 07ef510..3992b89 100644
+--- a/contrib/cubix/README.md
++++ b/contrib/cubix/README.md
+@@ -28,6 +28,7 @@ is still required.
+ | C20 | HTTPS certificate: self-signed on first boot; `SYS:TLS:CSR?` for a provider's certificate; `SYS:TLS:STATUS?` | `src/tls_cert.c`, `tls_test/`, `docs/` |
+ | C22 | MQTT broker verification: CA required (`SYS:MQTT:CA`), name checked, no plain-TCP fallback; TLS client checking made mandatory; connection slots sized for TLS | `src/mqtt.c`, `mqtt_tls_test/`, `docs/` |
+ | C23 | HTTPS certificate renewal from step-ca, renew-only: mutual-TLS renewal at half-life with back-off, new certificate for new handshakes without restarting HTTPS, RAM only; `SYS:TLS:RENEW:*` | `src/tls_renew.c`, `renew_test/`, `docs/` |
++| C24 | Renewal survives reboots and outages: each renewed certificate saved to flash; an expired one renewed with a token signed by the same key (step-ca `allowRenewalAfterExpiry`) | `src/tls_renew.c`, `renew_test/`, `docs/` |
+ 
+ `contrib/cubix/upstream/` holds a patch for upstream fanpico, prepared
+ from C22: MQTT broker verification with an optional `SYS:MQTT:CA`. It
+diff --git a/contrib/cubix/docs/C24-Renewal-Reboots-and-Expiry.md b/contrib/cubix/docs/C24-Renewal-Reboots-and-Expiry.md
+new file mode 100644
+index 0000000..03d6354
+--- /dev/null
++++ b/contrib/cubix/docs/C24-Renewal-Reboots-and-Expiry.md
+@@ -0,0 +1,138 @@
++# C24: certificate renewal that survives reboots and outages
++
++CUBIX four-K80 cooling controller, iteration C24. Draft, 2026-12-11.
++**Not flashed or built into hardware.** SAFE-01 (the independent power
++cutoff) is still required and is not affected by anything here.
++
++C23 kept renewed certificates in RAM only. So a controller that was off
++longer than one certificate lifetime came back unable to renew: step-ca
++only renews over mutual TLS while the certificate is still valid. C24
++adds both fixes that were chosen.
++
++## What changed
++
++1. **Each renewed certificate is saved to flash** (`cert.pem`, the full
++   chain), the way step's own renewer writes its files on Linux.
++   - After a reboot, the latest certificate is served from the first
++     handshake and renewed normally.
++   - The write happens from the renewal poll loop, never inside an lwIP
++     callback, and not while holding the lwIP lock.
++   - Flash wear: LittleFS spreads its writes, so even one renewal every
++     15 minutes is far below the flash's rated erase cycles over many
++     years.
++2. **An expired certificate is renewed with a token**, the way
++   `step ca renew` does when step-ca allows renewal after expiry:
++   - when the clock is set (SNTP) and the certificate has expired, the
++     controller doesn't try mutual TLS, which can't work any more;
++   - it sends `Authorization: Bearer <token>` instead. The token is a
++     JWT signed with the same private key (ES256), carrying the expired
++     certificate chain in its `x5cInsecure` header;
++   - claims: `iss` = `step-ca-client/1.0`, `sub` = the certificate's CN,
++     `aud` = `https://<server>/1.0/renew`, valid for 5 minutes, with a
++     random `jti` (step-ca accepts each token once).
++   - It stays **renew-only**: same key, same identity. step-ca checks
++     that the expired certificate chains to its root and that the token
++     is signed by that certificate's key.
++   - It needs step-ca's `allowRenewalAfterExpiry` claim (globally or on
++     the provisioner). Without it step-ca refuses (HTTP 401); the
++     controller logs this once and keeps retrying with back-off.
++
++These were checked against step-ca v0.30.2's source, not guessed:
++`AuthorizeRenewToken` in `authority/authorize.go`, and
++`ParseX5cInsecure` in `go.step.sm/crypto/jose`.
++
++### Setting it up
++
++As in C23, plus on step-ca (`ca.json`, in `authority.claims` or the
++provisioner's `claims`):
++
++```json
++"allowRenewalAfterExpiry": true
++```
++
++Without it, saving to flash still covers reboots shorter than one
++certificate lifetime.
++
++**Why it's safe enough:** an expired certificate can be renewed only by
++whoever holds its private key, which never leaves the controller. If
++the controller is lost or its key is exposed, revoke the certificate in
++step-ca (`step ca revoke`). Short certificates don't protect against key
++theft once renewal after expiry is allowed; revocation does.
++
++### Status
++
++`SYS:TLS:RENEW:STATus?` now also shows how many renewals used a token,
++and how many certificates were saved to flash (and whether any save
++failed).
++
++## Firmware changes
++
++| File | Change |
++|---|---|
++| `src/tls_renew.c` | Save to flash from the poll loop; the after-expiry token (`tls_renew_token()`): base64url, ES256 signature converted from DER to r‖s, CN from the certificate. |
++| `src/fanpico.h` | Two new prototypes. |
++
++## Tests
++
++`contrib/cubix/renew_test/` now runs four phases against one real
++step-ca (v0.30.2):
++
++| Phase | What it shows | Result |
++|---|---|---|
++| 1. full | The C23 checks, a token can be made, and **every renewal saved to flash**; flash holds the latest certificate | 23/23 |
++| 2. reboot | A new controller start on the same flash serves the **saved** certificate from the first handshake, renews it over mutual TLS, and saves that | 4/4 |
++| 3. expired, step-ca without `allowRenewalAfterExpiry` | A 1-minute certificate, expired: the token is refused (HTTP 401) and nothing changes | 2/2 |
++| 4. expired, step-ca restarted with `allowRenewalAfterExpiry` | Renewed **with a token**; new connections get it; it is saved; OpenSSL confirms the saved certificate is new and valid again | 3/3 + 1 |
++
++Phases 3 and 4 use the same controller code and the same expired
++certificate. Only step-ca's setting differs, which shows the refusal in
++phase 3 is step-ca's policy, not a malformed token.
++
++**Mutation checks** (each made to `tls_renew.c`, then all four phases
++run):
++
++| Mutation | Failures | step-ca's answer |
++|---|---|---|
++| T1: wrong `iss` | 4: phase 4 fails | "invalid issuer claim (iss)" |
++| T2: wrong `aud` | 4: phase 4 fails | "invalid audience claim (aud)" |
++| T3: wrong `sub` | 4: phase 4 fails | "invalid subject claim (sub)" |
++| T4: DER signature instead of r‖s | 4: phase 4 fails | "error validating renew token" |
++| T5: renewals not saved to flash | 8: phases 1, 2 and 4; after the reboot the old certificate is served | none |
++| T6: mutual TLS even when expired | 6: phases 3 and 4; step-ca never sees a request | none |
++
++In T1–T4 step-ca's error message names exactly the check that was
++broken, so each part of the token is checked independently.
++
++### Other checks
++
++- **`run_tests.sh`:** runs all four phases as step 10. Exit code 0, 163 "ok" lines.
++- **`policy_check.sh`:** passes.
++
++### Builds
++
++| Build | Result |
++|---|---|
++| `0400Z_K80` | No warnings from Fanpico code. Text 902,956 bytes (+2,040 over C23); bss 120,740 (+24). |
++| `0804D` on Pico 2 W (stock) | Unchanged: all 552 shared objects identical in code to upstream main. |
++| `0804D` on Pico 2 (stock) | Unchanged: all 148 identical. |
++| `0804D_K80` | Unchanged, 322,044 bytes. |
++
++## Not tested, and limits
++
++- **No hardware.** Renewal needs the C21 Wi-Fi module firmware to reach
++  step-ca.
++- **Token renewal needs the clock.** Without SNTP the controller can't
++  tell that its certificate has expired, and can't date a token. It
++  keeps trying mutual TLS, which step-ca refuses once the certificate
++  has expired.
++- **A failed save to flash** is logged and counted. The certificate in
++  RAM keeps being served and renewed, and the next renewal tries to
++  save again.
++- **Host names** are still untested; the test reaches step-ca by IP
++  address.
++
++## Next
++
++The grounding note (with the CUBIX fan-port findings), then C21 (Wi-Fi
++module firmware). Still open: C06, C07, the GP26 heartbeat, and the
++hardware items in the session log.
+diff --git a/contrib/cubix/renew_test/renew_test.c b/contrib/cubix/renew_test/renew_test.c
+index f8eb329..c3dabc0 100644
+--- a/contrib/cubix/renew_test/renew_test.c
++++ b/contrib/cubix/renew_test/renew_test.c
+@@ -17,7 +17,16 @@
+    The client trusts only the step-ca root and checks the name cubix-k80,
+    so a probe also proves the served chain is valid.
+ 
+-   Usage: renew_test <flash dir> <unit dir> <step-ca port>
++   Modes (C24):
++     full             the C23 checks, plus: every renewal saved to flash
++     reboot           a new start on the same flash: the saved (renewed)
++                      certificate is served from boot and renewed normally
++     expired-refused  the certificate has expired and step-ca does not
++                      allow renewal after expiry: the token is refused
++     expired          the same, with allowRenewalAfterExpiry: renewed with
++                      a token, served and saved
++
++   Usage: renew_test <flash dir> <unit dir> <step-ca port> [mode]
+ */
+ 
+ #define _GNU_SOURCE
+@@ -461,6 +470,32 @@ static int cmd(const char *c, char *out, size_t outlen, int timeout_ms)
+ static unsigned renewals(void) { unsigned r; tls_renew_get(&r, NULL, NULL); return r; }
+ static unsigned fails(void) { unsigned f; tls_renew_get(NULL, &f, NULL); return f; }
+ static const char *cur_serial(void) { const char *s; tls_renew_get(NULL, NULL, &s); return s; }
++static unsigned by_token(void) { unsigned t; tls_renew_get_c24(&t, NULL, NULL); return t; }
++static unsigned saves(void) { unsigned v; tls_renew_get_c24(NULL, &v, NULL); return v; }
++static const char *last_err(void) { const char *e; tls_renew_get_c24(NULL, NULL, &e); return e; }
++
++/* serial of the certificate in the controller's flash, as tls_renew prints it */
++static void flash_serial(char *out, size_t len)
++{
++	char *pem = slurp(flashdir, "cert.pem");
++	mbedtls_x509_crt crt;
++	size_t n = 0;
++
++	out[0] = 0;
++	mbedtls_x509_crt_init(&crt);
++	if (!mbedtls_x509_crt_parse(&crt, (unsigned char *)pem, strlen(pem) + 1))
++		for (size_t i = 0; i < crt.serial.len && n + 3 < len; i++)
++			n += snprintf(out + n, len - n, "%02X", crt.serial.p[i]);
++	mbedtls_x509_crt_free(&crt);
++	free(pem);
++}
++
++static void put_file(const char *d, const char *name, const char *text)
++{
++	char p[512]; FILE *fp;
++	snprintf(p, sizeof(p), "%s/%s", d, name);
++	if ((fp = fopen(p, "w"))) { fputs(text, fp); fclose(fp); }
++}
+ 
+ static int wait_renewals(unsigned n, int timeout_s)
+ {
+@@ -501,6 +536,12 @@ static void unit_tests(void)
+ 	check("unit: an HTTP 401 from step-ca is refused", tls_renew_handle_response(e401, strlen(e401)) != 0);
+ 	check("unit: refusals change nothing (serial, renewal count)",
+ 	      !strcmp(before, cur_serial()) && renewals() == 0);
++	/* C24: the after-expiry token has the JWS compact form header.claims.sig */
++	char *tok = tls_renew_token();
++	check("unit: a renewal token can be made (three JWS parts)",
++	      tok && strchr(tok, '.') && strchr(strchr(tok, '.') + 1, '.')
++	      && !strchr(strchr(strchr(tok, '.') + 1, '.') + 1, '.'));
++	free(tok);
+ 	free(other_key);
+ 	free(fake_ca);
+ }
+@@ -508,10 +549,12 @@ static void unit_tests(void)
+ int main(int argc, char **argv)
+ {
+ 	int sv[2], cv[2];
+-	char s0[64], s1[64], s2[64], s3[64], r[64];
++	char s0[64], s1[64], s2[64], s3[64], r[64], f[64];
++	const char *mode = argc > 4 ? argv[4] : "full";
+ 
+ 	if (argc < 4) return 2;
+ 	flashdir = argv[1]; unitdir = argv[2]; ca_port = atoi(argv[3]);
++	printf("--- mode: %s\n", mode);
+ 	setvbuf(stdout, NULL, _IONBF, 0);
+ 	signal(SIGPIPE, SIG_IGN);
+ 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) || socketpair(AF_UNIX, SOCK_STREAM, 0, cv)) return 2;
+@@ -542,6 +585,45 @@ int main(int argc, char **argv)
+ 	l = altcp_listen(l);
+ 	altcp_accept(l, echo_accept);
+ 
++	if (!strcmp(mode, "reboot")) {
++		/* C24: a reboot comes back with the last renewed certificate */
++		char *last = slurp(unitdir, "last.serial");
++		probe(s0, sizeof(s0));
++		check("after a reboot, new connections get the last renewed certificate (from flash)",
++		      s0[0] && !strcmp(s0, last));
++		check("first renewal after the reboot, over mutual TLS", wait_renewals(1, 60) && by_token() == 0);
++		probe(s1, sizeof(s1));
++		check("  ...new connections get it", s1[0] && strcmp(s1, s0) && !strcmp(s1, cur_serial()));
++		poll_ms(500);
++		flash_serial(f, sizeof(f));
++		check("  ...and it is saved to flash", saves() == 1 && !strcmp(f, cur_serial()));
++		free(last);
++		goto done;
++	}
++	if (!strcmp(mode, "expired-refused")) {
++		char before[64];
++		snprintf(before, sizeof(before), "%s", cur_serial());
++		until = sys_now() + 40000;
++		while (fails() < 1 && (int32_t)(sys_now() - until) < 0) poll_ms(100);
++		check("expired certificate, step-ca without allowRenewalAfterExpiry: the token is refused",
++		      fails() >= 1 && renewals() == 0 && strstr(last_err(), "refused"));
++		printf("    last error: %s\n", last_err());
++		flash_serial(f, sizeof(f));
++		check("  ...and nothing changes (served and saved certificate)",
++		      !strcmp(cur_serial(), before) && !strcmp(f, before) && saves() == 0);
++		goto done;
++	}
++	if (!strcmp(mode, "expired")) {
++		check("expired certificate: renewed with a token (allowRenewalAfterExpiry)",
++		      wait_renewals(1, 60) && by_token() == 1);
++		probe(s1, sizeof(s1));
++		check("  ...new connections get the new certificate", s1[0] && !strcmp(s1, cur_serial()));
++		poll_ms(500);
++		flash_serial(f, sizeof(f));
++		check("  ...and it is saved to flash", saves() == 1 && !strcmp(f, cur_serial()));
++		goto done;
++	}
++
+ 	unit_tests();
+ 
+ 	/* 1. before renewal: the enrollment certificate is served */
+@@ -584,6 +666,14 @@ int main(int argc, char **argv)
+ 	      s3[0] && strcmp(s3, s2) && !strcmp(s3, cur_serial()));
+ 	check("the session from before every renewal still works", ping_ok());
+ 
++	/* C24: each renewal was saved; flash holds the latest */
++	poll_ms(500);
++	flash_serial(f, sizeof(f));
++	check("every renewal saved to flash; flash holds the latest certificate",
++	      saves() == renewals() && !strcmp(f, cur_serial()));
++	put_file(unitdir, "last.serial", cur_serial());
++
++done:
+ 	tls_renew_print_status();
+ 	kill(child, SIGTERM);
+ 	waitpid(child, NULL, 0);
+diff --git a/contrib/cubix/renew_test/run.sh b/contrib/cubix/renew_test/run.sh
+index db6acbf..5a47cfe 100755
+--- a/contrib/cubix/renew_test/run.sh
++++ b/contrib/cubix/renew_test/run.sh
+@@ -45,28 +45,36 @@ $CC -O1 -Wall -Wextra -Werror -Wno-unused-parameter $defs $inc -c "$here/renew_t
+ $CC -o "$w/t" "$w/test.o" "$w/tls_renew.o" "$w/netlink_ppp.o" $objs
+ 
+ # ---- a throwaway step-ca: certificates of 3 minutes ----
++# (renewal after expiry is off at first; phase 4 turns it on)
+ export STEPPATH="$w/step" NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+ port=$((19000 + $$ % 1000))
+ printf 'renew-test-only\n' > "$w/pw"
+ "$STEP" ca init --deployment-type standalone --name "Renew Test CA" --dns 10.42.0.1 \
+ 	--dns 127.0.0.1 --address "127.0.0.1:$port" --provisioner test \
+ 	--password-file "$w/pw" --provisioner-password-file "$w/pw" > "$w/init.log" 2>&1
+-python3 - "$STEPPATH" "$port" <<'EOF'
++ca_config() { # allowRenewalAfterExpiry: true|false
++	python3 - "$STEPPATH" "$port" "$1" <<'EOF'
+ import json, sys
+ p = sys.argv[1] + '/config/ca.json'; c = json.load(open(p))
+ c['authority']['claims'] = {"minTLSCertDuration": "1m", "defaultTLSCertDuration": "3m",
+-                            "maxTLSCertDuration": "24h"}
++                            "maxTLSCertDuration": "24h",
++                            "allowRenewalAfterExpiry": sys.argv[3] == "true"}
+ json.dump(c, open(p, 'w'), indent=2)
+ p = sys.argv[1] + '/config/defaults.json'; d = json.load(open(p))
+ d['ca-url'] = 'https://127.0.0.1:' + sys.argv[2]; json.dump(d, open(p, 'w'), indent=2)
+ EOF
+-"$STEPCA" --password-file "$w/pw" "$STEPPATH/config/ca.json" > "$w/ca.log" 2>&1 &
+-capid=$!
+-i=0
+-until curl -s --cacert "$STEPPATH/certs/root_ca.crt" "https://127.0.0.1:$port/health" | grep -q ok; do
+-	i=$((i + 1)); [ $i -gt 60 ] && { echo "step-ca did not start"; cat "$w/ca.log"; exit 1; }
+-	sleep 0.5
+-done
++}
++ca_start() {
++	"$STEPCA" --password-file "$w/pw" "$STEPPATH/config/ca.json" >> "$w/ca.log" 2>&1 &
++	capid=$!
++	i=0
++	until curl -s --cacert "$STEPPATH/certs/root_ca.crt" "https://127.0.0.1:$port/health" | grep -q ok; do
++		i=$((i + 1)); [ $i -gt 60 ] && { echo "step-ca did not start"; cat "$w/ca.log"; exit 1; }
++		sleep 0.5
++	done
++}
++ca_config false
++ca_start
+ 
+ # ---- controller flash: key, enrollment certificate, root, server ----
+ fl=$w/flash; u=$w/unit; mkdir "$fl" "$u"
+@@ -92,4 +100,34 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$u
+ openssl x509 -req -in "$w/dev.csr" -CA "$u/fakeroot.crt" -CAkey "$u/fake.key" -CAcreateserial -days 1 -out "$u/fakeca.crt" 2>/dev/null
+ openssl x509 -in "$fl/cert.pem" -noout -serial -dates | sed 's/^/    enrollment certificate: /'
+ 
+-timeout 600 "$w/t" "$fl" "$u" "$port"
++# C24: a second controller whose certificate (1 minute) will have expired
++# by the time phases 3 and 4 run
++fx=$w/flash-expired; mkdir "$fx"
++openssl ecparam -name prime256v1 -genkey -noout -out "$fx/key.pem" 2>/dev/null
++openssl req -new -key "$fx/key.pem" -subj /CN=cubix-k80 -addext "subjectAltName=DNS:cubix-k80" -out "$w/x.csr" 2>/dev/null
++sign "$w/x.csr" "$fx/cert.pem" 1m
++cp "$STEPPATH/certs/root_ca.crt" "$fx/stepca-root.pem"
++printf '10.42.0.1:9443' > "$fx/stepca.cfg"
++xserial=$(openssl x509 -in "$fx/cert.pem" -noout -serial)
++
++fail=0
++# 1. C23 checks plus saving to flash
++timeout 600 "$w/t" "$fl" "$u" "$port" full || fail=1
++# 2. reboot: the saved certificate is served from boot
++timeout 300 "$w/t" "$fl" "$u" "$port" reboot || fail=1
++# 3. expired, step-ca does not allow renewal after expiry
++until ! openssl x509 -in "$fx/cert.pem" -noout -checkend 0 > /dev/null; do sleep 5; done
++timeout 300 "$w/t" "$fx" "$u" "$port" expired-refused || fail=1
++# 4. step-ca restarted with allowRenewalAfterExpiry: renewed with a token
++kill "$capid"; wait "$capid" 2>/dev/null || true
++ca_config true
++ca_start
++timeout 300 "$w/t" "$fx" "$u" "$port" expired || fail=1
++if openssl x509 -in "$fx/cert.pem" -noout -checkend 30 > /dev/null \
++   && [ "$(openssl x509 -in "$fx/cert.pem" -noout -serial)" != "$xserial" ]; then
++	echo "ok    OpenSSL: the saved certificate is new and valid again"
++else
++	echo "FAIL  OpenSSL: the saved certificate is new and valid again"; fail=1
++fi
++[ $fail = 0 ] && echo "renewal C23+C24: all passed" || echo "renewal C23+C24: FAILED"
++exit $fail
+diff --git a/contrib/cubix/renew_test/stubs/fanpico.h b/contrib/cubix/renew_test/stubs/fanpico.h
+index 97758d5..c532671 100644
+--- a/contrib/cubix/renew_test/stubs/fanpico.h
++++ b/contrib/cubix/renew_test/stubs/fanpico.h
+@@ -19,6 +19,8 @@ void tls_renew_init(void);
+ void tls_renew_poll(void);
+ void tls_renew_now(void);
+ void tls_renew_get(unsigned *renewals, unsigned *failures, const char **serial);
++void tls_renew_get_c24(unsigned *by_token, unsigned *saves, const char **last_err);
++char *tls_renew_token(void);
+ int tls_renew_install_chain(const char *pem);
+ int tls_renew_handle_response(const char *resp, size_t len);
+ int tls_renew_print_status(void);
+diff --git a/contrib/cubix/run_tests.sh b/contrib/cubix/run_tests.sh
+index b9d50f7..a850807 100755
+--- a/contrib/cubix/run_tests.sh
++++ b/contrib/cubix/run_tests.sh
+@@ -23,8 +23,10 @@
+ #    and the right name gets the connection (and the password).
+ # 10. renew_test:       the real src/tls_renew.c renews the HTTPS certificate
+ #    from a real step-ca over the PPP link; new connections get each new
+-#    certificate, an open session survives (needs step and step-ca,
+-#    skipped otherwise).
++#    certificate, an open session survives; C24: renewals are saved to
++#    flash and served after a reboot, and an expired certificate is renewed
++#    with a token when step-ca allows it (needs step and step-ca, skipped
++#    otherwise).
+ set -e
+ here=$(cd "$(dirname "$0")" && pwd)
+ src=$here/../../src
+diff --git a/src/fanpico.h b/src/fanpico.h
+index 0ff343a..8c1b61d 100644
+--- a/src/fanpico.h
++++ b/src/fanpico.h
+@@ -600,6 +600,8 @@ void tls_renew_init(void);
+ void tls_renew_poll(void);
+ void tls_renew_now(void);
+ void tls_renew_get(unsigned *renewals, unsigned *failures, const char **serial);
++void tls_renew_get_c24(unsigned *by_token, unsigned *saves, const char **last_err);
++char *tls_renew_token(void);
+ int tls_renew_install_chain(const char *pem);
+ int tls_renew_handle_response(const char *resp, size_t len);
+ int tls_renew_print_status(void);
+diff --git a/src/tls_renew.c b/src/tls_renew.c
+index fcad343..a49ce71 100644
+--- a/src/tls_renew.c
++++ b/src/tls_renew.c
+@@ -15,11 +15,17 @@
+      it chains to that root.
+    - Renew at half of the remaining lifetime when the clock is set (SNTP),
+      otherwise at half of the certificate's lifetime counted from when it
+-     was received. On failure, retry with back-off while the old
+-     certificate is still valid.
+-   - Renewed certificates are kept in RAM only. After a reboot the
+-     certificate in flash (cert.pem, the enrollment certificate) is used
+-     and renewed again.
++     was received. On failure, retry with back-off.
++   - C24: each renewed chain is saved to flash (cert.pem), so a reboot
++     comes back with the latest certificate. The write happens from
++     tls_renew_poll(), outside lwIP callbacks.
++   - C24: once the certificate has expired (clock set by SNTP), mutual TLS
++     can no longer work, so the controller renews with a token instead,
++     as `step ca renew` does: a JWT signed with the same key, carrying the
++     expired chain in its x5cInsecure header (iss step-ca-client/1.0, sub
++     = the certificate's CN, aud https://<server>/1.0/renew, valid 5
++     minutes). step-ca accepts it only with allowRenewalAfterExpiry.
++     Still renew-only: same key, same identity.
+    - Hot reload: the HTTPS server's mbedTLS config gets a certificate
+      callback that hands the newest certificate to every new handshake.
+      Open sessions are not affected (a TLS session does not need the
+@@ -49,6 +55,12 @@
+ #include "mbedtls/ssl.h"
+ #include "mbedtls/x509_crt.h"
+ #include "mbedtls/pk.h"
++#include "mbedtls/entropy.h"
++#include "mbedtls/ctr_drbg.h"
++#include "mbedtls/sha256.h"
++#include "mbedtls/base64.h"
++#include "mbedtls/asn1.h"
++#include "mbedtls/oid.h"
+ 
+ #ifdef TLS_RENEW_ROOT_FILE
+ #define RENEW_ROOT_FILE  TLS_RENEW_ROOT_FILE
+@@ -68,6 +80,7 @@
+ #define RENEW_BACKOFF_MIN_S 15
+ #define RENEW_BACKOFF_MAX_S 600
+ #define CLOCK_VALID_AFTER 1735689600 /* 2025-01-01: SNTP has set the clock */
++#define TOKEN_LIFETIME_S  300
+ 
+ enum renew_state { R_IDLE, R_RESOLVING, R_CONNECTING, R_WAITING };
+ 
+@@ -91,6 +104,11 @@ static struct {
+ 	unsigned renewals, failures;
+ 	char last_err[96];
+ 	bool expired_logged;
++	bool save_pending;       /* C24: write cur_pem to flash from the poll loop */
++	unsigned saves, save_failures;
++	unsigned by_token;       /* renewals done with an after-expiry token */
++	bool use_token;          /* the attempt in progress uses a token */
++	char *token;
+ 	enum renew_state st;
+ 	struct altcp_pcb *pcb;
+ 	struct altcp_tls_config *ccfg;
+@@ -264,6 +282,9 @@ int tls_renew_install_chain(const char *pem)
+ 	note_cert(&R.slot[idx]);
+ 	R.got_ms = now_ms();
+ 	R.renewals++;
++	if (R.use_token)
++		R.by_token++;
++	R.save_pending = true;
+ 	R.expired_logged = false;
+ 	R.last_err[0] = 0;
+ 	schedule_renewal();
+@@ -348,6 +369,160 @@ out:
+ 	return res;
+ }
+ 
++/* ---- C24: renewal token for an expired certificate ---- */
++
++/* base64url without padding; returns the length, or -1 */
++static int b64url(const unsigned char *in, size_t len, char *out, size_t outsz)
++{
++	size_t n, i;
++
++	if (mbedtls_base64_encode((unsigned char *)out, outsz, &n, in, len))
++		return -1;
++	while (n && out[n - 1] == '=')
++		n--;
++	for (i = 0; i < n; i++) {
++		if (out[i] == '+')
++			out[i] = '-';
++		else if (out[i] == '/')
++			out[i] = '_';
++	}
++	out[n] = 0;
++	return (int)n;
++}
++
++/* DER ECDSA signature -> the 64-byte r||s that JWS ES256 uses */
++static int ecdsa_der_to_raw(const unsigned char *der, size_t len, unsigned char raw[64])
++{
++	unsigned char *p = (unsigned char *)der;
++	const unsigned char *end = der + len;
++	size_t l;
++
++	if (mbedtls_asn1_get_tag(&p, end, &l, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE))
++		return -1;
++	for (int i = 0; i < 2; i++) {
++		if (mbedtls_asn1_get_tag(&p, end, &l, MBEDTLS_ASN1_INTEGER))
++			return -1;
++		while (l > 32 && *p == 0) {
++			p++;
++			l--;
++		}
++		if (l > 32)
++			return -1;
++		memset(raw + i * 32, 0, 32 - l);
++		memcpy(raw + i * 32 + 32 - l, p, l);
++		p += l;
++	}
++	return 0;
++}
++
++static const mbedtls_x509_buf *subject_cn(const mbedtls_x509_crt *crt)
++{
++	const mbedtls_x509_name *n;
++
++	for (n = &crt->subject; n; n = n->next) {
++		if (!MBEDTLS_OID_CMP(MBEDTLS_OID_AT_CN, &n->oid))
++			return &n->val;
++	}
++	return NULL;
++}
++
++/* A renewal token for the current chain, signed with our key; malloc'd.
++ * Needs the clock (SNTP). */
++char *tls_renew_token(void)
++{
++	static const char pers[] = "fanpico-tls-renew";
++	mbedtls_entropy_context entropy;
++	mbedtls_ctr_drbg_context drbg;
++	mbedtls_x509_crt chain;
++	const mbedtls_x509_crt *c;
++	const mbedtls_x509_buf *cn;
++	unsigned char hash[32], sig[80], raw[64], jti[16];
++	char *hdr = NULL, *claims = NULL, *tok = NULL, *b64 = NULL;
++	size_t hdr_sz, slen, toklen;
++	char sub[64], jtihex[33];
++	int64_t now = (int64_t)time(NULL);
++	int n, ok = 0;
++
++	mbedtls_x509_crt_init(&chain);
++	mbedtls_entropy_init(&entropy);
++	mbedtls_ctr_drbg_init(&drbg);
++	if (!clock_valid() || !R.key_ok || !R.cur_pem
++	    || mbedtls_x509_crt_parse(&chain, (const unsigned char *)R.cur_pem,
++				      strlen(R.cur_pem) + 1)
++	    || !(cn = subject_cn(&chain)) || cn->len >= sizeof(sub)
++	    || mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
++				     (const unsigned char *)pers, sizeof(pers) - 1)
++	    || mbedtls_ctr_drbg_random(&drbg, jti, sizeof(jti))) {
++		snprintf(R.last_err, sizeof(R.last_err), "cannot make a renewal token");
++		goto out;
++	}
++	memcpy(sub, cn->p, cn->len);
++	sub[cn->len] = 0;
++	for (int i = 0; i < 16; i++)
++		snprintf(jtihex + 2 * i, 3, "%02x", jti[i]);
++
++	/* header: {"alg":"ES256","typ":"JWT","x5cInsecure":["<std b64 DER>",...]} */
++	hdr_sz = 64;
++	for (c = &chain; c && c->raw.len; c = c->next)
++		hdr_sz += (c->raw.len + 2) / 3 * 4 + 4;
++	if (!(hdr = malloc(hdr_sz)) || !(b64 = malloc(hdr_sz)))
++		goto oom;
++	strcpy(hdr, "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"x5cInsecure\":[");
++	for (c = &chain; c && c->raw.len; c = c->next) {
++		size_t bl;
++		if (mbedtls_base64_encode((unsigned char *)b64, hdr_sz, &bl, c->raw.p, c->raw.len))
++			goto oom;
++		b64[bl] = 0;
++		strcat(hdr, c == &chain ? "\"" : ",\"");
++		strcat(hdr, b64);
++		strcat(hdr, "\"");
++	}
++	strcat(hdr, "]}");
++	if (!(claims = malloc(400)))
++		goto oom;
++	snprintf(claims, 400, "{\"aud\":\"https://%s:%u/1.0/renew\",\"iss\":\"step-ca-client/1.0\","
++		 "\"sub\":\"%s\",\"iat\":%lld,\"nbf\":%lld,\"exp\":%lld,\"jti\":\"%s\"}",
++		 R.host, R.port, sub, (long long)now, (long long)now,
++		 (long long)(now + TOKEN_LIFETIME_S), jtihex);
++
++	toklen = (strlen(hdr) + strlen(claims)) * 4 / 3 + 200;
++	if (!(tok = malloc(toklen)))
++		goto oom;
++	if ((n = b64url((unsigned char *)hdr, strlen(hdr), tok, toklen)) < 0)
++		goto oom;
++	tok[n++] = '.';
++	if (b64url((unsigned char *)claims, strlen(claims), tok + n, toklen - n) < 0)
++		goto oom;
++	/* sign "<header>.<claims>" with ES256 */
++	if (mbedtls_sha256((unsigned char *)tok, strlen(tok), hash, 0)
++	    || mbedtls_pk_sign(&R.key, MBEDTLS_MD_SHA256, hash, sizeof(hash), sig, sizeof(sig),
++			       &slen, mbedtls_ctr_drbg_random, &drbg)
++	    || ecdsa_der_to_raw(sig, slen, raw)) {
++		snprintf(R.last_err, sizeof(R.last_err), "cannot sign the renewal token");
++		goto out;
++	}
++	n = strlen(tok);
++	tok[n++] = '.';
++	if (b64url(raw, sizeof(raw), tok + n, toklen - n) < 0)
++		goto oom;
++	ok = 1;
++	goto out;
++oom:
++	snprintf(R.last_err, sizeof(R.last_err), "out of memory (renewal token)");
++out:
++	free(hdr);
++	free(claims);
++	free(b64);
++	if (!ok) {
++		free(tok);
++		tok = NULL;
++	}
++	mbedtls_x509_crt_free(&chain);
++	mbedtls_ctr_drbg_free(&drbg);
++	mbedtls_entropy_free(&entropy);
++	return tok;
++}
++
+ /* ---- renewal client ---- */
+ 
+ /* The client config is freed only from tls_renew_poll(), never inside an
+@@ -374,6 +549,8 @@ static void end_connection(void)
+ 	free(R.rx);
+ 	R.rx = NULL;
+ 	R.rx_len = 0;
++	free(R.token);
++	R.token = NULL;
+ 	R.st = R_IDLE;
+ }
+ 
+@@ -395,10 +572,11 @@ static void renew_failed(const char *why)
+ 	R.next_ms = now_ms() + (uint64_t)R.backoff_s * 1000;
+ 	log_msg(LOG_WARNING, "TLS: certificate renewal failed: %s; retry in %lu s",
+ 		R.last_err, (unsigned long)R.backoff_s);
+-	if (clock_valid() && (int64_t)time(NULL) >= R.not_after && !R.expired_logged) {
++	if (R.use_token && !R.expired_logged) {
+ 		R.expired_logged = true;
+-		log_msg(LOG_ERR, "TLS: the certificate has expired; step-ca will not renew"
+-			" it over mutual TLS. Load a new one with SYS:TLS:CERT.");
++		log_msg(LOG_ERR, "TLS: the certificate has expired and renewal with a"
++			" token failed; step-ca needs allowRenewalAfterExpiry, or load a"
++			" new certificate with SYS:TLS:CERT.");
+ 	}
+ }
+ 
+@@ -462,18 +640,29 @@ static void renew_err(void *arg, err_t err)
+ 
+ static err_t renew_connected(void *arg, struct altcp_pcb *pcb, err_t err)
+ {
+-	char req[160];
++	char *req;
++	size_t sz = 200 + (R.token ? strlen(R.token) : 0);
+ 	int n;
++	err_t werr;
+ 
+ 	(void)arg;
+ 	if (err != ERR_OK) {
+ 		fail_in_callback(pcb, "TLS connection to step-ca failed");
+ 		return ERR_ABRT;
+ 	}
+-	/* HTTP/1.0: no chunked encoding; step-ca closes when done */
+-	n = snprintf(req, sizeof(req), "POST /1.0/renew HTTP/1.0\r\nHost: %s\r\n"
+-		"Accept: application/json\r\nContent-Length: 0\r\n\r\n", R.host);
+-	if (altcp_write(pcb, req, n, TCP_WRITE_FLAG_COPY) != ERR_OK) {
++	if (!(req = malloc(sz))) {
++		fail_in_callback(pcb, "out of memory");
++		return ERR_ABRT;
++	}
++	/* HTTP/1.0: no chunked encoding; step-ca closes when done. With an
++	 * expired certificate the token takes the place of mutual TLS. */
++	n = snprintf(req, sz, "POST /1.0/renew HTTP/1.0\r\nHost: %s\r\n%s%s%s"
++		"Accept: application/json\r\nContent-Length: 0\r\n\r\n", R.host,
++		R.token ? "Authorization: Bearer " : "", R.token ? R.token : "",
++		R.token ? "\r\n" : "");
++	werr = altcp_write(pcb, req, n, TCP_WRITE_FLAG_COPY);
++	free(req);
++	if (werr != ERR_OK) {
+ 		fail_in_callback(pcb, "cannot send the request");
+ 		return ERR_ABRT;
+ 	}
+@@ -487,10 +676,22 @@ static void renew_connect(void)
+ 	mbedtls_ssl_context *ssl;
+ 
+ 	free_client_config();
+-	R.ccfg = altcp_tls_create_config_client_2wayauth(
+-		(const u8_t *)R.root_pem, strlen(R.root_pem) + 1,
+-		(const u8_t *)R.key_pem, strlen(R.key_pem) + 1, NULL, 0,
+-		(const u8_t *)R.cur_pem, strlen(R.cur_pem) + 1);
++	/* C24: an expired certificate can't authenticate a TLS handshake;
++	 * renew with a token signed by our key instead */
++	R.use_token = clock_valid() && (int64_t)time(NULL) >= R.not_after;
++	if (R.use_token) {
++		if (!(R.token = tls_renew_token())) {
++			renew_failed(NULL);
++			return;
++		}
++		R.ccfg = altcp_tls_create_config_client((const u8_t *)R.root_pem,
++							strlen(R.root_pem) + 1);
++	} else {
++		R.ccfg = altcp_tls_create_config_client_2wayauth(
++			(const u8_t *)R.root_pem, strlen(R.root_pem) + 1,
++			(const u8_t *)R.key_pem, strlen(R.key_pem) + 1, NULL, 0,
++			(const u8_t *)R.cur_pem, strlen(R.cur_pem) + 1);
++	}
+ 	if (!R.ccfg) {
+ 		renew_failed("cannot load the root, key or certificate");
+ 		return;
+@@ -629,6 +830,18 @@ void tls_renew_poll(void)
+ 	else if (R.st == R_IDLE && now >= R.next_ms)
+ 		renew_start();
+ 	netlink_lwip_unlock();
++
++	/* C24: keep the latest certificate across reboots (not from inside an
++	 * lwIP callback, and not holding the lwIP lock while flash is written) */
++	if (R.save_pending && R.cur_pem) {
++		R.save_pending = false;
++		if (flash_write_file(R.cur_pem, strlen(R.cur_pem) + 1, RENEW_CERT_FILE)) {
++			R.save_failures++;
++			log_msg(LOG_ERR, "TLS: cannot save the renewed certificate to flash");
++		} else {
++			R.saves++;
++		}
++	}
+ }
+ 
+ void tls_renew_now(void)
+@@ -636,7 +849,7 @@ void tls_renew_now(void)
+ 	R.next_ms = now_ms();
+ }
+ 
+-/* for tests and SYS:TLS:RENEW? */
++/* for tests */
+ void tls_renew_get(unsigned *renewals, unsigned *failures, const char **serial)
+ {
+ 	if (renewals)
+@@ -647,6 +860,16 @@ void tls_renew_get(unsigned *renewals, unsigned *failures, const char **serial)
+ 		*serial = R.serial;
+ }
+ 
++void tls_renew_get_c24(unsigned *by_token, unsigned *saves, const char **last_err)
++{
++	if (by_token)
++		*by_token = R.by_token;
++	if (saves)
++		*saves = R.saves;
++	if (last_err)
++		*last_err = R.last_err;
++}
++
+ int tls_renew_print_status(void)
+ {
+ 	uint64_t now = now_ms();
+@@ -657,7 +880,7 @@ int tls_renew_print_status(void)
+ 	}
+ 	printf("Renewal: step-ca at %s:%u\n", R.host, R.port);
+ 	printf("Serving: %s certificate, serial %s\n",
+-		R.have_renewed ? "renewed (RAM)" : "flash", R.serial);
++		R.have_renewed ? "renewed" : "flash", R.serial);
+ 	printf("Lifetime: %ld s", (long)(R.not_after - R.not_before));
+ 	if (clock_valid())
+ 		printf(", %ld s left", (long)(R.not_after - (int64_t)time(NULL)));
+@@ -667,7 +890,10 @@ int tls_renew_print_status(void)
+ 	else
+ 		printf("Next renewal: in %lu s\n",
+ 			(unsigned long)(R.next_ms > now ? (R.next_ms - now) / 1000 : 0));
+-	printf("Renewals: %u, failures: %u\n", R.renewals, R.failures);
++	printf("Renewals: %u (%u with a token after expiry), failures: %u\n",
++		R.renewals, R.by_token, R.failures);
++	printf("Saved to flash: %u%s\n", R.saves,
++		R.save_failures ? " (some saves failed)" : "");
+ 	if (R.last_err[0])
+ 		printf("Last error: %s\n", R.last_err);
+ 	return 0;
+-- 
+2.43.0
+

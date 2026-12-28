@@ -37,6 +37,11 @@
 #include "cJSON.h"
 #include "b64/ccommon.h"
 #include "fanpico.h"
+#if NETLINK_PPP
+#include "lwip/ip4_addr.h"
+#include "netlink.h"
+#include "netlink_port.h"
+#endif
 #include "command_util.h"
 #include "pico_sensor_lib.h"
 #include "lfs.h"
@@ -100,7 +105,9 @@ static int cmd_exit(const char *cmd, const char *args, int query, struct prev_cm
 		return 1;
 
 #if WIFI_SUPPORT
+#if !NETLINK_PPP  /* CUBIX K80 (C19): no Telnet in the netlink build */
 	telnetserver_disconnect();
+#endif
 	sshserver_disconnect();
 #endif
 	return 0;
@@ -112,7 +119,9 @@ static int cmd_who(const char *cmd, const char *args, int query, struct prev_cmd
 		return 1;
 
 #if WIFI_SUPPORT
+#if !NETLINK_PPP
 	telnetserver_who();
+#endif
 	sshserver_who();
 #endif
 	return 0;
@@ -2137,7 +2146,14 @@ static int cmd_tls_cert(const char *cmd, const char *args, int query, struct pre
 	else {
 		printf("Paste certificate in PEM format:\n");
 
-		if (read_pem_file(buf, buf_len, 5000, false) != 1) {
+		int pem_ok = (read_pem_file(buf, buf_len, 5000, false) == 1);
+#if NETLINK_PPP
+		/* C23: also keep the intermediate certificates pasted after it (as
+		 * in a step-ca bundle), so the full chain is served from boot */
+		while (pem_ok && read_pem_file(buf, buf_len, 1000, true) == 1)
+			;
+#endif
+		if (!pem_ok) {
 			printf("Invalid private key!\n");
 			res = 2;
 		} else {
@@ -2159,6 +2175,157 @@ static int cmd_tls_cert(const char *cmd, const char *args, int query, struct pre
 	free(buf);
 	return res;
 }
+#if NETLINK_PPP
+/* SYStem:TLS:CSR?  ->  certificate signing request (PEM) for the device's
+ * HTTPS key, to get a certificate from a provider (CUBIX K80, C20) */
+static int cmd_tls_csr(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (!query)
+		return 1;
+	return (tls_print_csr() ? 2 : 0);
+}
+
+/* SYStem:MQTT:CA  ->  paste the MQTT broker's CA certificate (PEM);
+ * SYStem:MQTT:CA?  shows it; SYStem:MQTT:CA DELETE removes it.
+ * The netlink build connects to the broker only if its certificate chains
+ * to this CA and matches the broker's name (CUBIX K80, C22). */
+static int cmd_mqtt_ca(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	uint32_t buf_len = 8192, file_size;
+	char *buf;
+	int res = 0;
+
+	if (query) {
+		if (flash_read_file(&buf, &file_size, MQTT_CA_FILE) == 0 && buf) {
+			tls_check_ca_pem(buf);
+			printf("%s\n", buf);
+			free(buf);
+			return 0;
+		}
+		printf("No MQTT broker CA certificate.\n");
+		return 2;
+	}
+	if (!strncasecmp(args, "DELETE", 7)) {
+		res = flash_delete_file(MQTT_CA_FILE);
+		if (res == -2) {
+			printf("No MQTT broker CA certificate.\n");
+			return 0;
+		}
+		printf(res ? "Failed to delete: %d\n" : "MQTT broker CA certificate deleted.\n", res);
+		return res ? 2 : 0;
+	}
+	if ((buf = malloc(buf_len)) == NULL)
+		return 2;
+	buf[0] = 0;
+#if WATCHDOG_ENABLED
+	watchdog_disable();
+#endif
+	printf("Paste the MQTT broker's CA certificate in PEM format:\n");
+	if (read_pem_file(buf, buf_len, 5000, false) != 1 || tls_check_ca_pem(buf) != 0) {
+		printf("Invalid certificate, not saved.\n");
+		res = 2;
+	} else if (flash_write_file(buf, strlen(buf) + 1, MQTT_CA_FILE)) {
+		printf("Failed to save the certificate.\n");
+		res = 2;
+	} else {
+		printf("MQTT broker CA certificate saved; it is used after a reboot.\n");
+	}
+#if WATCHDOG_ENABLED
+	watchdog_enable(WATCHDOG_REBOOT_DELAY, 1);
+#endif
+	free(buf);
+	return res;
+}
+
+/* SYStem:TLS:STATus?  ->  issuer, type, validity, fingerprint, key match */
+static int cmd_tls_status(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (!query)
+		return 1;
+	return (tls_print_status() ? 2 : 0);
+}
+
+/* C23: certificate renewal from step-ca */
+
+/* SYStem:TLS:RENEW:CA  ->  paste step-ca's root certificate (PEM);
+ * ? shows it; DELETE removes it. Used after a reboot. */
+static int cmd_tls_renew_ca(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	uint32_t buf_len = 8192, file_size;
+	char *buf;
+	int res = 0;
+
+	if (query) {
+		if (flash_read_file(&buf, &file_size, TLS_RENEW_ROOT_FILE) == 0 && buf) {
+			tls_check_ca_pem(buf);
+			printf("%s\n", buf);
+			free(buf);
+			return 0;
+		}
+		printf("No step-ca root certificate.\n");
+		return 2;
+	}
+	if (!strncasecmp(args, "DELETE", 7)) {
+		res = flash_delete_file(TLS_RENEW_ROOT_FILE);
+		if (res == -2) {
+			printf("No step-ca root certificate.\n");
+			return 0;
+		}
+		printf(res ? "Failed to delete: %d\n" : "step-ca root certificate deleted.\n", res);
+		return res ? 2 : 0;
+	}
+	if ((buf = malloc(buf_len)) == NULL)
+		return 2;
+	buf[0] = 0;
+#if WATCHDOG_ENABLED
+	watchdog_disable();
+#endif
+	printf("Paste step-ca's root certificate in PEM format:\n");
+	if (read_pem_file(buf, buf_len, 5000, false) != 1 || tls_check_ca_pem(buf) != 0) {
+		printf("Invalid certificate, not saved.\n");
+		res = 2;
+	} else if (flash_write_file(buf, strlen(buf) + 1, TLS_RENEW_ROOT_FILE)) {
+		printf("Failed to save the certificate.\n");
+		res = 2;
+	} else {
+		printf("step-ca root certificate saved; it is used after a reboot.\n");
+	}
+#if WATCHDOG_ENABLED
+	watchdog_enable(WATCHDOG_REBOOT_DELAY, 1);
+#endif
+	free(buf);
+	return res;
+}
+
+/* SYStem:TLS:RENEW:SERVer host[:port]  (empty: renewal off; after a reboot) */
+static int cmd_tls_renew_server(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (query)
+		return tls_renew_print_server() ? 2 : 0;
+	if (tls_renew_set_server(args)) {
+		printf("Invalid server (expected host[:port]).\n");
+		return 2;
+	}
+	return 0;
+}
+
+/* SYStem:TLS:RENEW:STATus?  ->  serial, lifetime, next renewal, errors */
+static int cmd_tls_renew_status(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (!query)
+		return 1;
+	return tls_renew_print_status() ? 2 : 0;
+}
+
+/* SYStem:TLS:RENEW:NOW  ->  renew as soon as possible */
+static int cmd_tls_renew_now(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (query)
+		return 1;
+	tls_renew_now();
+	return 0;
+}
+#endif
 #endif /* TLS_SUPPORT */
 
 static int cmd_ssh_auth(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
@@ -2331,6 +2498,7 @@ static int cmd_ssh_acls(const char *cmd, const char *args, int query, struct pre
 		SSH_MAX_ACL_ENTRIES);
 }
 
+#if !NETLINK_PPP  /* CUBIX K80 (C19): Telnet is removed from the netlink build */
 static int cmd_telnet_auth(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
 {
 	return bool_setting(cmd, args, query, prev_cmd,
@@ -2384,6 +2552,7 @@ static int cmd_telnet_acls(const char *cmd, const char *args, int query, struct 
 	return acl_list_change(cmd, args, query, prev_cmd, "Telnet Server ACLs",
 			conf->telnet_acls, TELNET_MAX_ACL_ENTRIES);
 }
+#endif /* !NETLINK_PPP */
 
 static int cmd_snmp_agent(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
 {
@@ -2944,6 +3113,9 @@ const struct cmd_t mqtt_commands[] = {
 	{ "PASSword",  4, NULL,              cmd_mqtt_pass },
 	{ "SCPI",      4, NULL,              cmd_mqtt_allow_scpi },
 #if TLS_SUPPORT
+#if NETLINK_PPP
+	{ "CA",        2, NULL,              cmd_mqtt_ca },
+#endif
 	{ "TLS",       3, NULL,              cmd_mqtt_tls },
 #endif
 	{ "HA",        2, mqtt_ha_commands, NULL },
@@ -2996,6 +3168,7 @@ const struct cmd_t ssh_commands[] = {
 	{ 0, 0, 0, 0 }
 };
 
+#if !NETLINK_PPP
 const struct cmd_t telnet_commands[] = {
 	{ "ACLs",      3, NULL,              cmd_telnet_acls },
 	{ "AUTH",      4, NULL,              cmd_telnet_auth },
@@ -3006,11 +3179,29 @@ const struct cmd_t telnet_commands[] = {
 	{ "USER",      4, NULL,              cmd_telnet_user },
 	{ 0, 0, 0, 0 }
 };
+#endif
+
+#if TLS_SUPPORT && NETLINK_PPP
+const struct cmd_t tls_renew_commands[] = {
+	{ "CA",        2, NULL,              cmd_tls_renew_ca },
+	{ "NOW",       3, NULL,              cmd_tls_renew_now },
+	{ "SERVer",    4, NULL,              cmd_tls_renew_server },
+	{ "STATus",    4, NULL,              cmd_tls_renew_status },
+	{ 0, 0, 0, 0 }
+};
+#endif
 
 const struct cmd_t tls_commands[] = {
 #if TLS_SUPPORT
 	{ "CERT",      4, NULL,              cmd_tls_cert },
+#if NETLINK_PPP
+	{ "CSR",       3, NULL,              cmd_tls_csr },
+#endif
 	{ "PKEY",      4, NULL,              cmd_tls_pkey },
+#if NETLINK_PPP
+	{ "RENEW",     5, tls_renew_commands, NULL },
+	{ "STATus",    4, NULL,              cmd_tls_status },
+#endif
 #endif
 	{ 0, 0, 0, 0 }
 };
@@ -3024,8 +3215,109 @@ const struct cmd_t i2c_commands[] = {
 	{ 0, 0, 0, 0 }
 };
 
+#if FAULT_LADDER_SUPPORT
+/* SYStem:FAULTs?  ->  <now>,<latched>,<reading>
+ * e.g. "NONE,BRANCH,0.909": nothing tripped now, a fan branch tripped earlier.
+ * PENDING means no debounced reading yet since boot. */
+static int cmd_faults(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	char now_s[48], latched_s[48];
+
+	if (!query)
+		return 1;
+
+	printf("%s,%s,%.3f\n",
+		fault_ladder_str(st->fault_now, now_s, sizeof(now_s)),
+		fault_ladder_str(st->fault_latched, latched_s, sizeof(latched_s)),
+		st->fault_ratio);
+	return 0;
+}
+
+/* SYStem:CUBIX?  ->  ON | OFF | OFF,UNPROVEN | UNKNOWN
+ * The Cubix's 12 V, seen through the optocoupler. OFF,UNPROVEN: no 12 V, and
+ * none seen since boot, so the sense wire may be loose. It reports; it does
+ * not make the Cubix safe to touch. */
+static int cmd_cubix(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (!query)
+		return 1;
+
+	printf("%s\n", cubix_power_str(st->cubix_power));
+	return 0;
+}
+
+/* SYStem:FAULTs:CLEar  ->  drop latched faults that are no longer present.
+ * An active fault stays latched. */
+static int cmd_faults_clear(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	if (query)
+		return 1;
+
+	fault_ladder_request_clear();
+#if CUBIX_K80_PROFILE
+	k80_status_request_clear();   /* C07: and a latched FAULT line */
+#endif
+	return 0;
+}
+
+const struct cmd_t fault_commands[] = {
+	{ "CLEar",     3, NULL,              cmd_faults_clear },
+	{ 0, 0, 0, 0 }
+};
+#endif
+
+#if ONEWIRE_SUPPORT && ONEWIRE_BUS_COUNT > 1
+/* SYStem:ONEWIRE:BUSes?  ->  one line per bus:
+ * <bus>,<gpio>,<status>,<devices found>,<failures>
+ * e.g. "2,13,EMPTY,0,0": nothing answers on card 2's bus. */
+static int cmd_onewire_buses(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	int pin;
+	uint status, found;
+	uint32_t failures;
+
+	if (!query)
+		return 1;
+
+	for (uint b = 0; b < ONEWIRE_BUS_COUNT; b++) {
+		if (onewire_bus_info(b, &pin, &status, &found, &failures))
+			continue;
+		printf("%u,%d,%s,%u,%lu\n", b + 1, pin,
+			onewire_bus_status_str(status), found, (unsigned long)failures);
+	}
+	return 0;
+}
+#endif
+
+#if NETLINK_PPP
+/* SYStem:NETLINK?  ->  <state>,<local ip>,<peer ip>,<ups>,<drops>,<overruns>
+ * e.g. "UP,10.42.0.2,10.42.0.1,1,0,0". <overruns> counts bytes or frames
+ * lost in the UART rings. */
+static int cmd_netlink(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+{
+	struct netlink_status st;
+	ip4_addr_t a;
+	char local[16], peer[16];
+
+	if (!query)
+		return 1;
+	netlink_get_status(&st);
+	ip4_addr_set_u32(&a, st.local_ip);
+	ip4addr_ntoa_r(&a, local, sizeof(local));
+	ip4_addr_set_u32(&a, st.peer_ip);
+	ip4addr_ntoa_r(&a, peer, sizeof(peer));
+	printf("%s,%s,%s,%lu,%lu,%lu\n", netlink_state_str(st.state), local, peer,
+		(unsigned long)st.ups, (unsigned long)st.drops,
+		(unsigned long)netlink_port_overruns());
+	return 0;
+}
+#endif
+
 #if ONEWIRE_SUPPORT
 const struct cmd_t onewire_commands[] = {
+#if ONEWIRE_BUS_COUNT > 1
+	{ "BUSes",     3, NULL,              cmd_onewire_buses },
+#endif
 	{ "SENsors",   3, NULL,              cmd_onewire_sensors },
 	{ 0, 0, 0, 0 }
 };
@@ -3033,11 +3325,17 @@ const struct cmd_t onewire_commands[] = {
 
 const struct cmd_t system_commands[] = {
 	{ "BOARD",     5, NULL,              cmd_board },
+#if FAULT_LADDER_SUPPORT
+	{ "CUBIX",     5, NULL,              cmd_cubix },
+#endif
 	{ "DEBUG",     5, NULL,              cmd_debug }, /* Obsolete ? */
 	{ "DISPlay",   4, display_commands,  cmd_display_type },
 	{ "ECHO",      4, NULL,              cmd_echo },
 	{ "ERRor",     3, NULL,              cmd_err },
 	{ "FANS",      4, NULL,              cmd_fans },
+#if FAULT_LADDER_SUPPORT
+	{ "FAULTs",    5, fault_commands,    cmd_faults },
+#endif
 	{ "FLASH",     5, NULL,              cmd_flash },
 	{ "I2C",       3, i2c_commands,      cmd_i2c },
 	{ "LED",       3, NULL,              cmd_led },
@@ -3047,6 +3345,9 @@ const struct cmd_t system_commands[] = {
 	{ "MEMTEST",   7, NULL,              cmd_memtest },
 	{ "MEMory",    3, NULL,              cmd_memory },
 	{ "NAME",      4, NULL,              cmd_name },
+#if NETLINK_PPP
+	{ "NETLINK",   4, NULL,              cmd_netlink },
+#endif
 #if ONEWIRE_SUPPORT
 	{ "ONEWIRE",   7, onewire_commands,  cmd_onewire },
 #endif
@@ -3068,7 +3369,9 @@ const struct cmd_t system_commands[] = {
 	{ "HTTP",      4, http_commands,     NULL },
 	{ "MQTT",      4, mqtt_commands,     NULL },
 	{ "SNMP",      4, snmp_commands,     NULL },
+#if !NETLINK_PPP
 	{ "TELNET",    6, telnet_commands,   NULL },
+#endif
 	{ "SSH",       3, ssh_commands,      NULL },
 	{ "TLS",       3, tls_commands,      NULL },
 #endif

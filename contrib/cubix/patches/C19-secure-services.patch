@@ -1,0 +1,1689 @@
+From 30b6435eb164f68b7fb4afe42bc4fb31002fcb72 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 02:17:20 +0000
+Subject: [PATCH] CUBIX K80 C19: HTTPS, SSH and MQTT over the Wi-Fi module link
+
+Runs Fanpico's network services over the C18 PPP link on the 0400Z_K80
+build, under the chosen policy (module allow-list plus SSH keys),
+enforced in code whatever the stored configuration says:
+
+- HTTPS only: httpd_inits() with the flash certificate; plain HTTP is
+  never started (httpd_init() is not in the image). Pages stay read-only.
+- SSH: public-key login only and always required; password user and the
+  ssh_auth setting ignored; server not started without a key. Host keys
+  (ed25519, ecdsa) are created on first boot and their fingerprints
+  logged.
+- Telnet removed entirely: no server, no SYS:TELNET commands.
+- SNMP not built.
+- MQTT: publish only, TLS required; every received command dropped
+  (including WRITE:VSENSOR); command topic not subscribed.
+
+How: network_netlink.c provides network.c's functions for netlink
+builds (network.c is not compiled there). A stand-in pico/cyw43_arch.h
+maps cyw43_arch_lwip_begin/end to a recursive lwIP lock that
+netlink_poll() also holds. lwipopts_netlink.h gains the service options
+(TLS via mbedTLS, HTTPS, MQTT, SNTP; httpd pools off because their
+set-up is in the plain-HTTP start-up). WIFI_SUPPORT is on for
+NETLINK_PPP so the settings and commands exist.
+
+Tests: sshd_sim runs the real sshd.c/ssh_util.c against stubs: 21/21
+(first-boot keys, later boot, generation and save failures, key-only
+login list, login forced on, refusal with no keys); 5 of 6 mutations
+caught, the sixth (adding RSA) is a no-op because the firmware builds
+wolfSSL with NO_RSA. policy_check.sh on the 0400Z ELF: 12/12 (and the
+stock Pico 2 W image fails 11, as it should). run_tests.sh exits 0.
+
+Builds: 0400Z_K80 text 874,108, no warnings from Fanpico code. Stock
+Pico 2 W (0804D): 552 shared objects identical in code to upstream
+main, text unchanged at 1,185,372. Stock Pico 2: 148 identical, text
+315,868. 0804D_K80 unchanged at 322,044.
+
+Not run on hardware. MQTT TLS does not verify the broker certificate
+(existing Fanpico behaviour). The module firmware is C20.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J5U3mq5doTkYEitckSgG6K
+---
+ CMakeLists.txt                                |  30 +-
+ contrib/cubix/README.md                       |   6 +
+ .../docs/C19-Secure-Services-Over-Netlink.md  | 164 ++++++++++
+ contrib/cubix/netlink_test/netlink_host.c     |   4 +
+ contrib/cubix/policy_check.sh                 |  33 ++
+ contrib/cubix/run_tests.sh                    |  14 +
+ contrib/cubix/sshd_sim.c                      | 224 +++++++++++++
+ contrib/cubix/stubs_sshd/fanpico.h            |  63 ++++
+ contrib/cubix/stubs_sshd/pico-sshd.h          |  40 +++
+ contrib/cubix/stubs_sshd/util_net.h           |   9 +
+ contrib/cubix/stubs_sshd/wolfssh/keygen.h     |   9 +
+ contrib/cubix/stubs_sshd/wolfssh/ssh.h        |  12 +
+ contrib/cubix/stubs_sshd/wolfssl/ssl.h        |   5 +
+ .../cubix/stubs_sshd/wolfssl/wolfcrypt/asn.h  |   1 +
+ .../stubs_sshd/wolfssl/wolfcrypt/wc_port.h    |   2 +
+ src/command.c                                 |  10 +
+ src/fanpico.c                                 |   9 -
+ src/fanpico.h                                 |   7 +-
+ src/lwipopts_netlink.h                        |  58 +++-
+ src/mqtt.c                                    |  15 +-
+ src/netlink.h                                 |   6 +
+ src/netlink_compat/pico/cyw43_arch.h          |  25 ++
+ src/netlink_ppp.c                             |   5 +
+ src/netlink_rp2.c                             |  17 +
+ src/network.c                                 |   3 +
+ src/network_netlink.c                         | 304 ++++++++++++++++++
+ src/ssh_util.c                                |  53 +++
+ src/sshd.c                                    |  34 +-
+ 28 files changed, 1146 insertions(+), 16 deletions(-)
+ create mode 100644 contrib/cubix/docs/C19-Secure-Services-Over-Netlink.md
+ create mode 100755 contrib/cubix/policy_check.sh
+ create mode 100644 contrib/cubix/sshd_sim.c
+ create mode 100644 contrib/cubix/stubs_sshd/fanpico.h
+ create mode 100644 contrib/cubix/stubs_sshd/pico-sshd.h
+ create mode 100644 contrib/cubix/stubs_sshd/util_net.h
+ create mode 100644 contrib/cubix/stubs_sshd/wolfssh/keygen.h
+ create mode 100644 contrib/cubix/stubs_sshd/wolfssh/ssh.h
+ create mode 100644 contrib/cubix/stubs_sshd/wolfssl/ssl.h
+ create mode 100644 contrib/cubix/stubs_sshd/wolfssl/wolfcrypt/asn.h
+ create mode 100644 contrib/cubix/stubs_sshd/wolfssl/wolfcrypt/wc_port.h
+ create mode 100644 src/netlink_compat/pico/cyw43_arch.h
+ create mode 100644 src/network_netlink.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a580f56..136c21f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -250,11 +250,26 @@ endif()
+ 
+ if (FANPICO_BOARD STREQUAL "0400Z_K80")
+   # CUBIX K80 (C18): PPP-over-UART link to an external Wi-Fi module
++  # (C19): HTTPS, SSH and MQTT over it; plain HTTP, Telnet, SNMP not built
+   message("Enabling PPP link to the Wi-Fi module...")
+-  target_compile_definitions(fanpico PRIVATE NETLINK_PPP=1)
++  target_compile_definitions(fanpico PRIVATE NETLINK_PPP=1 NETLINK_SERVICES=1)
++  # stand-in pico/cyw43_arch.h: maps the radio's lwIP lock to netlink's
++  target_include_directories(fanpico BEFORE PRIVATE src/netlink_compat)
++  # only the password-hash helpers from pico-telnetd (the commands and
++  # pico-sshd use them), not its Telnet server
++  target_include_directories(fanpico PRIVATE libs/pico-telnetd/include)
+   target_sources(fanpico PRIVATE
+     src/netlink_ppp.c
+     src/netlink_rp2.c
++    src/network_netlink.c
++    src/syslog.c
++    src/httpd.c
++    src/mqtt.c
++    src/sshd.c
++    src/ssh_util.c
++    src/util_net.c
++    libs/pico-telnetd/src/utils.c
++    libs/pico-telnetd/src/sha512crypt.c
+     )
+   target_link_libraries(fanpico PRIVATE
+     pico_lwip_core
+@@ -262,8 +277,21 @@ if (FANPICO_BOARD STREQUAL "0400Z_K80")
+     pico_lwip_netif
+     pico_lwip_ppp
+     pico_lwip_arch
++    pico_lwip_sntp
++    pico_lwip_http
++    pico_lwip_mqtt
++    pico_lwip_mbedtls
++    pico_mbedtls
++    pico-sshd-lib
++    wolfssl
++    wolfssh
+     hardware_uart
+     )
++  set_source_files_properties(
++    ${PICO_LWIP_PATH}/src/apps/altcp_tls/altcp_tls_mbedtls.c
++    PROPERTIES
++    COMPILE_OPTIONS "-Wno-unused-result"
++    )
+ endif()
+ 
+ target_compile_options(fanpico PRIVATE -Wall)
+diff --git a/contrib/cubix/README.md b/contrib/cubix/README.md
+index c04149d..9d72ad4 100644
+--- a/contrib/cubix/README.md
++++ b/contrib/cubix/README.md
+@@ -24,6 +24,7 @@ is still required.
+ | C16 | One 1-Wire bus per card on GP12-GP15: fixed slots, faults stay on their bus, `SYS:ONEWIRE:BUSES?` | `src/onewire_multi.c`, `docs/` |
+ | C17 | Rev 6: floating external 12 V supply instead of a USB isolator, input eFuse at about 7 A, eFuse fault budget | `efuse_budget.py`, `bom/`, `docs/` |
+ | C18 | PPP link to an external Wi-Fi module on UART0 (GP28/GP29), `SYS:NETLINK?`; heartbeat reservation moves to GP26 | `src/netlink*`, `netlink_test/`, `docs/` |
++| C19 | HTTPS, SSH and MQTT over the link: HTTPS only, SSH keys only with host keys made on first boot, Telnet removed, MQTT publish-only over TLS | `src/network_netlink.c`, `src/sshd.c`, `sshd_sim.c`, `policy_check.sh`, `docs/` |
+ 
+ ## Tests
+ 
+@@ -38,5 +39,10 @@ against an independent lwIP PPP server over a socketpair: link up, TCP
+ echo, link loss, reconnect. It needs lwIP (`LWIP_DIR` or `PICO_SDK_PATH`)
+ and is skipped without it; `run_tests.sh` calls it last.
+ 
++`contrib/cubix/sshd_sim.c` (run by `run_tests.sh`) checks the netlink
++build's SSH rules on the real `src/sshd.c` and `src/ssh_util.c`.
++`contrib/cubix/policy_check.sh <fanpico.elf>` checks a built 0400Z_K80
++image for code that must not be in it (plain HTTP, Telnet, SNMP).
++
+ `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
+ from datasheet values; it exits non-zero if a check fails.
+diff --git a/contrib/cubix/docs/C19-Secure-Services-Over-Netlink.md b/contrib/cubix/docs/C19-Secure-Services-Over-Netlink.md
+new file mode 100644
+index 0000000..76c309f
+--- /dev/null
++++ b/contrib/cubix/docs/C19-Secure-Services-Over-Netlink.md
+@@ -0,0 +1,164 @@
++# C19: HTTPS, SSH and MQTT over the Wi-Fi module link
++
++CUBIX four-K80 cooling controller, iteration C19. Draft, 2026-12-11.
++**Not flashed or built into hardware.** SAFE-01 (the independent power
++cutoff) is still required and is not affected by anything here.
++
++## What this step does
++
++C18 gave the RP2350-Zero an IP link through an external Wi-Fi module. C19
++runs Fanpico's existing network services over that link, under the policy
++the owner chose (allow-list plus SSH keys). The firmware enforces the rules
++in code, whatever the stored configuration says.
++
++| Service | Netlink build (0400Z_K80) |
++|---|---|
++| HTTPS status pages | On when a TLS certificate and key are loaded. Read-only. No login. |
++| Plain HTTP | Never started. The plain-HTTP start-up is not in the image. |
++| SSH (configuration) | Public-key login only, always required. Password login refused. Not started if no key is configured. |
++| SSH host keys | Created on first boot (ed25519 and ecdsa); fingerprints written to the log. |
++| Telnet | Removed: no server code and no `SYS:TELNET` commands. |
++| SNMP | Not built. |
++| MQTT | Publish only, TLS only. Nothing received is acted on, including `WRITE:VSENSOR`. The command topic is not subscribed. |
++| Syslog, NTP | Available. NTP needs a configured server, because PPP has no DHCP. |
++
++**Who can connect** is limited in two places:
++- **The Wi-Fi module (C20)** forwards the HTTPS and SSH ports only from
++  addresses on its allow-list.
++- **SSH's own allow-list** (`SYS:SSH:ACLS`) applies on the RP2350 as well.
++  This works only if the module keeps the client's source address when it
++  forwards (destination NAT without source NAT). That is a C20
++  requirement.
++
++## First-time setup (USB console)
++
++There is no password way in, so the SSH key must be loaded over USB
++before SSH works:
++
++1. Load a public key:
++   `SYS:SSH:PUBKEY:ADD <user> ssh-ed25519 AAAA... <comment>`
++2. Turn the SSH server on: `SYS:SSH:SERVER 1`.
++3. Optionally, set SSH's allow-list: `SYS:SSH:ACLS <address>/<prefix>,...`.
++4. For HTTPS, load a certificate and key: `SYS:TLS:CERT` and
++   `SYS:TLS:PKEY` (each asks you to paste PEM).
++5. Save (`CONF:SAVE`) and reboot.
++6. On the first boot the log shows
++   `SSH host key created: ed25519 SHA256:...`. Compare that with the
++   fingerprint your SSH client shows on its first connection.
++   `SYS:SSH:KEY:LIST` prints the fingerprints again at any time.
++
++## Firmware changes
++
++New files:
++
++| File | What it does |
++|---|---|
++| `src/network_netlink.c` | The netlink build's network layer. It provides the same functions as `network.c`: starts the link and the services, mirrors the link into the status commands, publishes MQTT, enforces the policy. |
++| `src/netlink_compat/pico/cyw43_arch.h` | Stand-in for the radio driver header. Its `cyw43_arch_lwip_begin()/end()` lock calls, used by Fanpico, pico-sshd and the libraries, become netlink's lwIP lock. Nothing else from the radio driver exists, so radio code cannot build by mistake. |
++
++Changed files:
++
++| File | Change |
++|---|---|
++| `src/netlink_ppp.c`, `src/netlink_rp2.c`, `src/netlink.h` | Recursive lwIP lock, taken around all lwIP work in `netlink_poll()`. |
++| `src/lwipopts_netlink.h` | Service options under `NETLINK_SERVICES`: TLS through mbedTLS, HTTPS, MQTT, SNTP. lwIP heap 32 KB. httpd memory pools off, because their set-up lives in the plain-HTTP start-up. |
++| `src/sshd.c`, `src/ssh_util.c` | First-boot host keys. Login list built from public keys only. Login always required. Refuses to start with no keys. |
++| `src/mqtt.c` | Netlink build: every received command dropped; command topic not subscribed. |
++| `src/command.c` | Netlink build: Telnet commands and the Telnet session calls removed. |
++| `src/fanpico.h` | `WIFI_SUPPORT` also on `NETLINK_PPP` builds, so the network settings and commands exist. |
++| `src/network.c` | Not compiled on netlink builds. |
++| `src/fanpico.c` | The link is now started and polled through `network_init()`/`network_poll()`; the C18 direct calls are gone. |
++| `CMakeLists.txt` | 0400Z_K80 links the service code. From pico-telnetd, only its password-hash helpers are compiled; pico-sshd uses them. |
++
++Every `NETLINK_PPP` change is behind a preprocessor test, so the other
++builds are untouched (see "Builds").
++
++### Locking
++
++On a Pico W, lwIP runs inside the radio driver's background interrupt,
++and code takes the driver's lock before calling lwIP. Here lwIP runs from
++the core0 loop. `netlink_poll()` holds a recursive mutex while it works,
++and every `cyw43_arch_lwip_begin()` takes the same mutex. Core1 code that
++logs to syslog waits while core0 is inside lwIP, as it does on a Pico W.
++The longest wait would be a TLS handshake, roughly a few hundred
++milliseconds; that is estimated, not measured.
++
++## Tests
++
++### SSH rules: `contrib/cubix/sshd_sim.c` (new)
++
++The real `src/sshd.c` and `src/ssh_util.c`, built as the netlink build,
++run against stand-ins for wolfSSH, pico-sshd and flash (`stubs_sshd/`).
++The test configuration tries to weaken SSH: a password is set, login is
++turned off, one key has no user name and one user has no key.
++
++| Area | Checks | Result |
++|---|---|---|
++| First boot | ed25519 and ecdsa each generated once and saved; no RSA; both fingerprints logged; server loads both keys and starts | 6 ok |
++| Login list | exactly the 2 complete keys, in order; no password entry; no nameless or keyless entry; login required although the setting is off | 5 ok |
++| Later boot | nothing generated or logged as created; server starts | 3 ok |
++| ecdsa generation fails | ed25519 still made; error logged; server starts with one key | 3 ok |
++| Flash save fails | error logged and not reported as created; the other key still made | 2 ok |
++| No public keys | server not started; reason logged | 2 ok |
++
++All 21 pass.
++
++**Mutation checks** (each change made to a copy of the source):
++
++| Mutation | Failures |
++|---|---|
++| No first-boot key creation | 16 |
++| Login follows the setting | 2 |
++| Start with no keys | 3 |
++| Keep keys with no user name | 4 |
++| Regenerate keys every boot | 3 |
++| Also make RSA | 0. The firmware builds wolfSSL with `NO_RSA`, so the key table has no RSA entry and this change does nothing there either. |
++
++### Policy check on the built firmware: `contrib/cubix/policy_check.sh` (new)
++
++This script reads the linked symbols of a `fanpico.elf`:
++- **Must be absent:** the plain-HTTP start-up, the Telnet server and
++  commands, SNMP.
++- **Must be present:** the HTTPS start-up, host-key creation, the netlink
++  lock.
++
++On the 0400Z image all 12 pass. As a sanity check, the stock Pico 2 W
++image fails 11.
++
++### Full suite
++
++`run_tests.sh` now also runs `sshd_sim`. Exit code 0, every section
++passed. The C18 PPP test still passes with the new lock.
++
++### Builds
++
++| Build | Result |
++|---|---|
++| `0400Z_K80` (RP2350-Zero) | 0 warnings from Fanpico code. A clean build shows wolfSSL's own 4 `sp_int.c` warnings, which the unmodified Pico 2 W build also shows. Text 874,108 bytes (flash is 4 MB); bss 116,832 bytes. |
++| `0804D` on Pico 2 W (stock, with Wi-Fi) | Text 1,185,372 bytes, the same as upstream. All 552 shared objects have identical code to a build of upstream main. |
++| `0804D` on Pico 2 (stock) | Text 315,868 bytes. All 148 shared objects identical to upstream. |
++| `0804D_K80` (Pico 2) | Text 322,044 bytes, unchanged. |
++
++## Not tested, and limits
++
++- **No hardware.** HTTPS, SSH and MQTT have not run over the link. The host
++  tests cover the SSH rules and the PPP link separately. The services
++  themselves are Fanpico's existing, unmodified code.
++- **MQTT over TLS does not check the broker's certificate.** Fanpico
++  creates its TLS client with no CA, so the traffic is encrypted but a
++  machine-in-the-middle could pose as the broker and capture its password.
++  Loading a CA for the broker is a later step.
++- **HTTPS needs a certificate and key loaded by hand.** A self-signed
++  certificate created on first boot, like the SSH host keys, would remove
++  that step; not done here.
++- **wolfSSH may still offer "password" as a login method.** Every password
++  attempt fails, because no password entry exists.
++
++## Next
++
++- **C20:** Wi-Fi module firmware. PPP server, NAT, and forwards for HTTPS
++  and SSH only, from allow-listed addresses, keeping the source address.
++  Outgoing MQTT, NTP and syslog. Baud rate 460800.
++- **Still open:** C06, C07, the GP26 heartbeat, fan start-up current (sets
++  the ITIMER cap), the reverse-polarity part, the supply choice and float
++  check, the carrier schematic, and the BOM row for the module.
+diff --git a/contrib/cubix/netlink_test/netlink_host.c b/contrib/cubix/netlink_test/netlink_host.c
+index 0b4a329..6fe40fd 100644
+--- a/contrib/cubix/netlink_test/netlink_host.c
++++ b/contrib/cubix/netlink_test/netlink_host.c
+@@ -47,6 +47,10 @@ u32_t sys_now(void)
+ 
+ u32_t sys_jiffies(void) { return sys_now(); }
+ 
++/* single-threaded test: the lwIP lock is a no-op */
++void netlink_lwip_lock(void) {}
++void netlink_lwip_unlock(void) {}
++
+ void netlink_port_init(void) {}
+ int netlink_port_read(uint8_t *buf, int len)
+ {
+diff --git a/contrib/cubix/policy_check.sh b/contrib/cubix/policy_check.sh
+new file mode 100755
+index 0000000..49a8795
+--- /dev/null
++++ b/contrib/cubix/policy_check.sh
+@@ -0,0 +1,33 @@
++#!/bin/sh
++# policy_check.sh - check a built 0400Z_K80 firmware against the C19 network policy
++# SPDX-License-Identifier: GPL-3.0-or-later
++#
++# Usage: policy_check.sh <build-dir>/fanpico.elf
++# Looks at the linked symbols: code that must not be in the image (plain
++# HTTP start-up, Telnet, SNMP) and code that must be (HTTPS start-up, SSH
++# host-key creation, the netlink lwIP lock). Needs arm-none-eabi-nm.
++set -e
++elf=$1
++[ -f "$elf" ] || { echo "usage: $0 fanpico.elf"; exit 2; }
++NM=${NM:-arm-none-eabi-nm}
++syms=$(mktemp)
++trap 'rm -f "$syms"' EXIT
++$NM "$elf" | awk '{print $NF}' | sort -u > "$syms"
++fail=0
++for s in httpd_init telnet_server_init telnet_server_start telnetserver_init \
++         cmd_telnet_server cmd_telnet_auth snmp_init fanpico_snmp_init; do
++	if grep -qx "$s" "$syms"; then
++		echo "FAIL  $s is in the image"; fail=$((fail + 1))
++	else
++		echo "ok    $s absent"
++	fi
++done
++for s in httpd_inits ssh_ensure_host_keys netlink_lwip_lock netlink_init; do
++	if grep -qx "$s" "$syms"; then
++		echo "ok    $s present"
++	else
++		echo "FAIL  $s missing"; fail=$((fail + 1))
++	fi
++done
++[ $fail -eq 0 ] && echo "policy: all passed" || echo "policy: $fail failure(s)"
++exit $fail
+diff --git a/contrib/cubix/run_tests.sh b/contrib/cubix/run_tests.sh
+index 17829ca..408a17a 100755
+--- a/contrib/cubix/run_tests.sh
++++ b/contrib/cubix/run_tests.sh
+@@ -12,6 +12,9 @@
+ # 6. netlink_test:      the real src/netlink_ppp.c against an independent lwIP
+ #    PPP server over a socketpair (needs lwIP: LWIP_DIR or PICO_SDK_PATH,
+ #    skipped otherwise; takes about a minute).
++# 7. sshd_sim:          the real src/sshd.c and src/ssh_util.c (netlink build):
++#    host keys made on first boot, public-key login only, compiled beside
++#    stubs_sshd/.
+ set -e
+ here=$(cd "$(dirname "$0")" && pwd)
+ src=$here/../../src
+@@ -45,4 +48,15 @@ else
+ 	echo "efuse_budget.py skipped: python3 not found"
+ fi
+ 
++sd=$work/sshd
++mkdir -p "$sd"
++cp -R "$here/stubs_sshd/." "$sd/"
++cp "$src/sshd.c" "$src/ssh_util.c" "$sd/"
++# -Wno-format/-Wno-sign-compare: upstream code written for ARM, where uint32_t
++# is unsigned long
++$CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign-compare \
++	-DNETLINK_PPP=1 -DNO_RSA -DNDEBUG \
++	-I"$sd" -o "$sd/sshd_sim" "$here/sshd_sim.c" "$sd/sshd.c" "$sd/ssh_util.c"
++"$sd/sshd_sim"
++
+ "$here/netlink_test/build.sh"
+diff --git a/contrib/cubix/sshd_sim.c b/contrib/cubix/sshd_sim.c
+new file mode 100644
+index 0000000..655dded
+--- /dev/null
++++ b/contrib/cubix/sshd_sim.c
+@@ -0,0 +1,224 @@
++/* sshd_sim.c - host test of the SSH rules in the netlink build (CUBIX K80, C19)
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Compiles the real src/sshd.c and src/ssh_util.c with NETLINK_PPP=1
++   against stubs_sshd/ (wolfSSH, pico-sshd and flash replaced), then checks:
++   - first boot creates the ed25519 and ecdsa host keys, logs their
++     fingerprints, and never makes RSA;
++   - a later boot creates nothing;
++   - one key type failing to generate or save does not stop the other;
++   - only public-key users reach the login list: no password entry, even
++     with a password set, and entries without a name or key are dropped;
++   - login is required even when the configuration turns it off;
++   - with no public keys configured the server is not started.
++   Run by run_tests.sh.
++*/
++
++#define _GNU_SOURCE
++#include <stdarg.h>
++#include "fanpico.h"
++#include "pico-sshd.h"
++#include "wolfssh/keygen.h"
++
++static struct fanpico_config config;
++const struct fanpico_config *cfg = &config;
++static int failures = 0;
++
++static void check(const char *what, int ok)
++{
++	printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
++	if (!ok)
++		failures++;
++}
++
++/* ---- log capture ---- */
++static char logbuf[8192];
++void log_msg(int priority, const char *format, ...)
++{
++	char line[512];
++	va_list ap;
++	(void)priority;
++	va_start(ap, format);
++	vsnprintf(line, sizeof(line), format, ap);
++	va_end(ap);
++	strncat(logbuf, line, sizeof(logbuf) - strlen(logbuf) - 2);
++	strcat(logbuf, "\n");
++}
++static int logged(const char *s) { return strstr(logbuf, s) != NULL; }
++
++/* ---- flash: a few named files, with injectable write failure ---- */
++struct file { char name[32]; char data[256]; uint32_t size; int used; };
++static struct file files[8];
++static const char *fail_write_of = NULL;
++
++static struct file *find(const char *n)
++{
++	for (int i = 0; i < 8; i++)
++		if (files[i].used && !strcmp(files[i].name, n))
++			return &files[i];
++	return NULL;
++}
++int flash_file_size(const char *n) { struct file *f = find(n); return f ? (int)f->size : -2; }
++int flash_read_file(char **buf, uint32_t *size, const char *n)
++{
++	struct file *f = find(n);
++	if (!f)
++		return -2;
++	*buf = malloc(f->size);
++	memcpy(*buf, f->data, f->size);
++	*size = f->size;
++	return 0;
++}
++int flash_write_file(const char *buf, uint32_t size, const char *n)
++{
++	if (fail_write_of && !strcmp(fail_write_of, n))
++		return -5;
++	struct file *f = find(n);
++	for (int i = 0; !f && i < 8; i++)
++		if (!files[i].used)
++			f = &files[i];
++	f->used = 1;
++	strcpy(f->name, n);
++	memcpy(f->data, buf, size);
++	f->size = size;
++	return 0;
++}
++int flash_delete_file(const char *n) { struct file *f = find(n); if (!f) return -2; f->used = 0; return 0; }
++
++/* ---- key generation: fake keys, counted, injectable failure ---- */
++static int made_ed25519, made_ecdsa;
++static int fail_ecdsa;
++int wolfSSH_MakeEd25519Key(byte *out, word32 outSz, word32 size)
++{
++	(void)outSz; (void)size;
++	made_ed25519++;
++	memcpy(out, "ED25519-KEY", 11);
++	return 11;
++}
++int wolfSSH_MakeEcdsaKey(byte *out, word32 outSz, word32 size)
++{
++	(void)outSz; (void)size;
++	made_ecdsa++;
++	if (fail_ecdsa)
++		return -1;
++	memcpy(out, "ECDSA-P256-KEY", 14);
++	return 14;
++}
++
++/* ---- pico-sshd ---- */
++static ssh_server_t server;
++static int server_started, pkeys_loaded;
++ssh_server_t* ssh_server_new(size_t a, size_t b) { (void)a; (void)b; memset(&server, 0, sizeof(server)); return &server; }
++bool ssh_server_start(ssh_server_t *st, bool stdio) { (void)st; (void)stdio; server_started = 1; return true; }
++int ssh_server_add_priv_key(ssh_server_t *st, int type, const uint8_t *k, uint32_t l) { (void)st; (void)type; (void)k; (void)l; pkeys_loaded++; return 0; }
++const char *ssh_server_get_pubkey_hash(const void *k, uint32_t l, char *s, uint32_t sl)
++{
++	snprintf(s, sl, "FP-%.*s", (int)l, (const char *)k);
++	return s;
++}
++bool ssh_server_client_connected(ssh_server_t *st) { (void)st; return false; }
++err_t ssh_server_get_client_ip(const ssh_server_t *st, ip_addr_t *ip, uint16_t *port) { (void)st; (void)ip; (void)port; return 0; }
++err_t ssh_server_disconnect_client(ssh_server_t *st) { (void)st; return 0; }
++const char *ssh_server_connection_state_name(ssh_connection_state_t s) { (void)s; return ""; }
++int wolfCrypt_Init(void) { return 0; }
++int wolfSSH_Init(void) { return WS_SUCCESS; }
++void make_netmask(ip_addr_t *nm, uint8_t prefix) { nm->addr = prefix ? ~0u << (32 - prefix) : 0; }
++const char *ipaddr_ntoa(const ip_addr_t *ip) { (void)ip; return "?"; }
++char *base64encode_raw(const void *in, size_t len) { (void)in; (void)len; return NULL; }
++int base64decode_raw(const void *in, size_t len, void **out) { (void)in; (void)len; (void)out; return -1; }
++char *strncopy(char *d, const char *s, size_t n) { strncpy(d, s, n); d[n - 1] = 0; return d; }
++
++/* ---- helpers ---- */
++static void boot(void)
++{
++	logbuf[0] = 0;
++	made_ed25519 = made_ecdsa = 0;
++	server_started = pkeys_loaded = 0;
++	sshserver_init();
++}
++static void wipe_flash(void) { memset(files, 0, sizeof(files)); }
++static void set_key(int i, const char *user, int size)
++{
++	struct ssh_public_key *k = &config.ssh_pub_keys[i];
++	strcpy(k->username, user);
++	strcpy(k->type, "ssh-ed25519");
++	memset(k->pubkey, 'A' + i, sizeof(k->pubkey));
++	k->pubkey_size = size;
++}
++static const ssh_user_auth_entry_t *users(void) { return (const ssh_user_auth_entry_t *)server.auth_cb_ctx; }
++
++int main(void)
++{
++	/* configuration that tries to weaken SSH: password set, auth off */
++	strcpy(config.ssh_user, "admin");
++	strcpy(config.ssh_pwhash, "$6$salt$hash");
++	config.ssh_auth = false;
++	set_key(0, "ops", 51);
++	set_key(1, "", 51);       /* no user name: must be dropped */
++	set_key(2, "backup", 0);  /* no key: must be dropped */
++	set_key(3, "audit", 51);
++
++	/* 1. first boot */
++	wipe_flash();
++	boot();
++	check("first boot: ed25519 host key generated once", made_ed25519 == 1);
++	check("first boot: ecdsa host key generated once", made_ecdsa == 1);
++	check("first boot: both saved to flash",
++	      flash_file_size("ssh-ed25519.der") == 11 && flash_file_size("ssh-ecdsa.der") == 14);
++	check("first boot: no RSA key made", flash_file_size("ssh-rsa.der") < 0);
++	check("first boot: fingerprints logged",
++	      logged("SSH host key created: ed25519 SHA256:FP-ED25519-KEY") &&
++	      logged("SSH host key created: ecdsa SHA256:FP-ECDSA-P256-KEY"));
++	check("first boot: server loads both keys and starts", pkeys_loaded == 2 && server_started);
++
++	/* 2. the login list */
++	const ssh_user_auth_entry_t *u = users();
++	int n = 0, passwords = 0, ok_names = 1;
++	for (; u && u[n].username; n++) {
++		if (u[n].type != WOLFSSH_USERAUTH_PUBLICKEY)
++			passwords++;
++		if (strlen(u[n].username) < 1 || u[n].auth_len < 1)
++			ok_names = 0;
++	}
++	check("login list: exactly the 2 complete public keys", n == 2);
++	check("login list: no password entry although a password is set", passwords == 0);
++	check("login list: no entry without a name or key", ok_names);
++	check("login list: ops then audit",
++	      n == 2 && !strcmp(u[0].username, "ops") && !strcmp(u[1].username, "audit"));
++	check("login required although ssh_auth is off", server.auth_enabled == true);
++
++	/* 3. later boot: keys exist */
++	boot();
++	check("later boot: no key generated", made_ed25519 == 0 && made_ecdsa == 0);
++	check("later boot: nothing logged as created", !logged("SSH host key created"));
++	check("later boot: server starts", server_started);
++
++	/* 4. ecdsa generation fails: ed25519 still made, server still starts */
++	wipe_flash();
++	fail_ecdsa = 1;
++	boot();
++	fail_ecdsa = 0;
++	check("ecdsa fails: ed25519 still created", flash_file_size("ssh-ed25519.der") == 11);
++	check("ecdsa fails: error logged", logged("failed to generate ecdsa key"));
++	check("ecdsa fails: server starts with one key", pkeys_loaded == 1 && server_started);
++
++	/* 5. flash write fails for ed25519 */
++	wipe_flash();
++	fail_write_of = "ssh-ed25519.der";
++	boot();
++	fail_write_of = NULL;
++	check("save fails: error logged, not reported as created",
++	      logged("failed to save ed25519 key") && !logged("created: ed25519"));
++	check("save fails: ecdsa still created", flash_file_size("ssh-ecdsa.der") == 14);
++
++	/* 6. no public keys: not started, password or not */
++	memset(config.ssh_pub_keys, 0, sizeof(config.ssh_pub_keys));
++	boot();
++	check("no public keys: server not started", !server_started);
++	check("no public keys: reason logged", logged("no public keys configured"));
++
++	printf("%s (%d failure%s)\n", failures ? "FAILED" : "all passed",
++	       failures, failures == 1 ? "" : "s");
++	return failures ? 1 : 0;
++}
+diff --git a/contrib/cubix/stubs_sshd/fanpico.h b/contrib/cubix/stubs_sshd/fanpico.h
+new file mode 100644
+index 0000000..47fee03
+--- /dev/null
++++ b/contrib/cubix/stubs_sshd/fanpico.h
+@@ -0,0 +1,63 @@
++/* Stub fanpico.h for sshd_sim (CUBIX K80, C19): only what src/sshd.c and
++   src/ssh_util.c use, with the same names and types as the real header. */
++#ifndef FANPICO_H
++#define FANPICO_H 1
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <stdbool.h>
++
++#define LOG_ERR     3
++#define LOG_WARNING 4
++#define LOG_NOTICE  5
++#define LOG_INFO    6
++#define LOG_DEBUG   7
++void log_msg(int priority, const char *format, ...);
++
++typedef struct { uint32_t addr; } ip_addr_t;
++typedef struct acl_entry_t {
++	ip_addr_t ip;
++	uint8_t prefix;
++} acl_entry_t;
++
++#define SSH_MAX_ACL_ENTRIES 4
++#define SSH_MAX_PUB_KEYS    4
++#define MAX_USERNAME_LEN    16
++#define MAX_PWHASH_LEN      128
++
++struct ssh_public_key {
++	char username[MAX_USERNAME_LEN + 1];
++	char type[32 + 1];
++	char name[32 + 1];
++	uint8_t pubkey[128];
++	uint16_t pubkey_size;
++};
++
++struct fanpico_config {
++	bool ssh_auth;
++	uint16_t ssh_port;
++	char ssh_user[MAX_USERNAME_LEN + 1];
++	char ssh_pwhash[MAX_PWHASH_LEN + 1];
++	struct ssh_public_key ssh_pub_keys[SSH_MAX_PUB_KEYS];
++	acl_entry_t ssh_acls[SSH_MAX_ACL_ENTRIES];
++};
++extern const struct fanpico_config *cfg;
++
++int flash_read_file(char **bufptr, uint32_t *sizeptr, const char *filename);
++int flash_write_file(const char *buf, uint32_t size, const char *filename);
++int flash_delete_file(const char *filename);
++int flash_file_size(const char *filename);
++char *base64encode_raw(const void *input, size_t input_len);
++int base64decode_raw(const void *input, size_t input_len, void **output);
++char *strncopy(char *dst, const char *src, size_t size);
++
++void ssh_list_pkeys();
++int ssh_create_pkey(const char* args);
++int ssh_delete_pkey(const char* args);
++int ssh_get_pkey(int index, char** buf_ptr, uint32_t* buf_size_ptr, const char** name_ptr);
++int ssh_ensure_host_keys(void);
++int str_to_ssh_pubkey(const char *s, struct ssh_public_key *pk);
++const char* ssh_pubkey_to_str(const struct ssh_public_key *pk, char *s, size_t s_len);
++void sshserver_init();
++#endif
+diff --git a/contrib/cubix/stubs_sshd/pico-sshd.h b/contrib/cubix/stubs_sshd/pico-sshd.h
+new file mode 100644
+index 0000000..c101241
+--- /dev/null
++++ b/contrib/cubix/stubs_sshd/pico-sshd.h
+@@ -0,0 +1,40 @@
++/* Stub pico-sshd.h for sshd_sim: the server struct fields sshd.c sets */
++#ifndef PICO_SSHD_H
++#define PICO_SSHD_H 1
++#include <stdint.h>
++#include <stdbool.h>
++#include "wolfssh/ssh.h"
++#include "fanpico.h"
++
++#define MAX_LOGIN_LENGTH 32
++typedef enum { CS_NONE = 0, CS_ACCEPT, CS_CONNECT } ssh_connection_state_t;
++
++typedef struct ssh_server_t {
++	ssh_connection_state_t cstate;
++	char login[MAX_LOGIN_LENGTH + 1];
++	uint16_t port;
++	const char *banner;
++	bool auth_enabled;
++	uint8_t max_auth_tries;
++	void *auth_cb_ctx;
++	void (*log_cb)(int priority, const char *format, ...);
++	int (*allow_connect_cb)(ip_addr_t *src_ip);
++} ssh_server_t;
++
++typedef struct ssh_user_auth_entry_t {
++	int type;
++	const char *username;
++	const uint8_t *auth;
++	uint32_t auth_len;
++} ssh_user_auth_entry_t;
++
++typedef int err_t;
++ssh_server_t* ssh_server_new(size_t rxbuf_size, size_t txbuf_size);
++bool ssh_server_start(ssh_server_t *st, bool stdio);
++bool ssh_server_client_connected(ssh_server_t *st);
++err_t ssh_server_get_client_ip(const ssh_server_t *st, ip_addr_t *ip, uint16_t *port);
++err_t ssh_server_disconnect_client(ssh_server_t *st);
++const char *ssh_server_get_pubkey_hash(const void *pkey, uint32_t pkey_len, char *str_buf, uint32_t str_buf_len);
++int ssh_server_add_priv_key(ssh_server_t *st, int type, const uint8_t *key, uint32_t key_len);
++const char *ssh_server_connection_state_name(ssh_connection_state_t state);
++#endif
+diff --git a/contrib/cubix/stubs_sshd/util_net.h b/contrib/cubix/stubs_sshd/util_net.h
+new file mode 100644
+index 0000000..2481a89
+--- /dev/null
++++ b/contrib/cubix/stubs_sshd/util_net.h
+@@ -0,0 +1,9 @@
++/* Stub util_net.h for sshd_sim */
++#ifndef UTIL_NET_H
++#define UTIL_NET_H 1
++#include "fanpico.h"
++void make_netmask(ip_addr_t *nm, uint8_t prefix);
++#define ip_addr_netcmp(a, b, m) ((((a)->addr ^ (b)->addr) & (m)->addr) == 0)
++#define ip_addr_set_zero(ip) ((ip)->addr = 0)
++const char *ipaddr_ntoa(const ip_addr_t *ip);
++#endif
+diff --git a/contrib/cubix/stubs_sshd/wolfssh/keygen.h b/contrib/cubix/stubs_sshd/wolfssh/keygen.h
+new file mode 100644
+index 0000000..762194f
+--- /dev/null
++++ b/contrib/cubix/stubs_sshd/wolfssh/keygen.h
+@@ -0,0 +1,9 @@
++/* Stub wolfssh/keygen.h for sshd_sim */
++#ifndef WOLFSSH_KEYGEN_H
++#define WOLFSSH_KEYGEN_H 1
++#include "wolfssh/ssh.h"
++#define WOLFSSH_ECDSAKEY_PRIME256 256
++#define WOLFSSH_ED25519KEY 25519
++int wolfSSH_MakeEcdsaKey(byte *out, word32 outSz, word32 size);
++int wolfSSH_MakeEd25519Key(byte *out, word32 outSz, word32 size);
++#endif
+diff --git a/contrib/cubix/stubs_sshd/wolfssh/ssh.h b/contrib/cubix/stubs_sshd/wolfssh/ssh.h
+new file mode 100644
+index 0000000..4de20fe
+--- /dev/null
++++ b/contrib/cubix/stubs_sshd/wolfssh/ssh.h
+@@ -0,0 +1,12 @@
++/* Stub wolfssh/ssh.h for sshd_sim */
++#ifndef WOLFSSH_SSH_H
++#define WOLFSSH_SSH_H 1
++#include <stdint.h>
++typedef unsigned char byte;
++typedef uint32_t word32;
++#define WS_SUCCESS 0
++#define WOLFSSH_FORMAT_ASN1 1
++#define WOLFSSH_USERAUTH_PASSWORD 1
++#define WOLFSSH_USERAUTH_PUBLICKEY 2
++int wolfSSH_Init(void);
++#endif
+diff --git a/contrib/cubix/stubs_sshd/wolfssl/ssl.h b/contrib/cubix/stubs_sshd/wolfssl/ssl.h
+new file mode 100644
+index 0000000..45543eb
+--- /dev/null
++++ b/contrib/cubix/stubs_sshd/wolfssl/ssl.h
+@@ -0,0 +1,5 @@
++/* Stub wolfssl/ssl.h for sshd_sim */
++#ifndef WOLFSSL_SSL_H
++#define WOLFSSL_SSL_H 1
++int wolfCrypt_Init(void);
++#endif
+diff --git a/contrib/cubix/stubs_sshd/wolfssl/wolfcrypt/asn.h b/contrib/cubix/stubs_sshd/wolfssl/wolfcrypt/asn.h
+new file mode 100644
+index 0000000..0c2066b
+--- /dev/null
++++ b/contrib/cubix/stubs_sshd/wolfssl/wolfcrypt/asn.h
+@@ -0,0 +1 @@
++/* Stub for sshd_sim */
+diff --git a/contrib/cubix/stubs_sshd/wolfssl/wolfcrypt/wc_port.h b/contrib/cubix/stubs_sshd/wolfssl/wolfcrypt/wc_port.h
+new file mode 100644
+index 0000000..2d4fb98
+--- /dev/null
++++ b/contrib/cubix/stubs_sshd/wolfssl/wolfcrypt/wc_port.h
+@@ -0,0 +1,2 @@
++/* Stub for sshd_sim */
++#include "wolfssl/ssl.h"
+diff --git a/src/command.c b/src/command.c
+index 6724d99..4479dd9 100644
+--- a/src/command.c
++++ b/src/command.c
+@@ -105,7 +105,9 @@ static int cmd_exit(const char *cmd, const char *args, int query, struct prev_cm
+ 		return 1;
+ 
+ #if WIFI_SUPPORT
++#if !NETLINK_PPP  /* CUBIX K80 (C19): no Telnet in the netlink build */
+ 	telnetserver_disconnect();
++#endif
+ 	sshserver_disconnect();
+ #endif
+ 	return 0;
+@@ -117,7 +119,9 @@ static int cmd_who(const char *cmd, const char *args, int query, struct prev_cmd
+ 		return 1;
+ 
+ #if WIFI_SUPPORT
++#if !NETLINK_PPP
+ 	telnetserver_who();
++#endif
+ 	sshserver_who();
+ #endif
+ 	return 0;
+@@ -2336,6 +2340,7 @@ static int cmd_ssh_acls(const char *cmd, const char *args, int query, struct pre
+ 		SSH_MAX_ACL_ENTRIES);
+ }
+ 
++#if !NETLINK_PPP  /* CUBIX K80 (C19): Telnet is removed from the netlink build */
+ static int cmd_telnet_auth(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+ {
+ 	return bool_setting(cmd, args, query, prev_cmd,
+@@ -2389,6 +2394,7 @@ static int cmd_telnet_acls(const char *cmd, const char *args, int query, struct
+ 	return acl_list_change(cmd, args, query, prev_cmd, "Telnet Server ACLs",
+ 			conf->telnet_acls, TELNET_MAX_ACL_ENTRIES);
+ }
++#endif /* !NETLINK_PPP */
+ 
+ static int cmd_snmp_agent(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+ {
+@@ -3001,6 +3007,7 @@ const struct cmd_t ssh_commands[] = {
+ 	{ 0, 0, 0, 0 }
+ };
+ 
++#if !NETLINK_PPP
+ const struct cmd_t telnet_commands[] = {
+ 	{ "ACLs",      3, NULL,              cmd_telnet_acls },
+ 	{ "AUTH",      4, NULL,              cmd_telnet_auth },
+@@ -3011,6 +3018,7 @@ const struct cmd_t telnet_commands[] = {
+ 	{ "USER",      4, NULL,              cmd_telnet_user },
+ 	{ 0, 0, 0, 0 }
+ };
++#endif
+ 
+ const struct cmd_t tls_commands[] = {
+ #if TLS_SUPPORT
+@@ -3164,7 +3172,9 @@ const struct cmd_t system_commands[] = {
+ 	{ "HTTP",      4, http_commands,     NULL },
+ 	{ "MQTT",      4, mqtt_commands,     NULL },
+ 	{ "SNMP",      4, snmp_commands,     NULL },
++#if !NETLINK_PPP
+ 	{ "TELNET",    6, telnet_commands,   NULL },
++#endif
+ 	{ "SSH",       3, ssh_commands,      NULL },
+ 	{ "TLS",       3, tls_commands,      NULL },
+ #endif
+diff --git a/src/fanpico.c b/src/fanpico.c
+index 9550b9c..5ad55c1 100644
+--- a/src/fanpico.c
++++ b/src/fanpico.c
+@@ -40,9 +40,6 @@
+ #include "hardware/vreg.h"
+ 
+ #include "fanpico.h"
+-#if NETLINK_PPP
+-#include "netlink.h"
+-#endif
+ #include "command_util.h"
+ #include "util_rp2.h"
+ #include "psram.h"
+@@ -266,9 +263,6 @@ static void setup()
+ #if FAULT_LADDER_SUPPORT
+ 	fault_ladder_init();
+ #endif
+-#if NETLINK_PPP
+-	netlink_init();
+-#endif
+ 
+ 	/* Setup GPIO pins... */
+ 	log_msg(LOG_NOTICE, "Initialize GPIO...");
+@@ -584,9 +578,6 @@ int main()
+ 		if (time_passed(&t_network, 1)) {
+ 			network_poll();
+ 		}
+-#if NETLINK_PPP
+-		netlink_poll();
+-#endif
+ 		if (time_passed(&t_ram, 1000)) {
+ 			log_msg(LOG_DEBUG, "update persistent mem start");
+ 			update_persistent_memory();
+diff --git a/src/fanpico.h b/src/fanpico.h
+index 6b81419..43917ae 100644
+--- a/src/fanpico.h
++++ b/src/fanpico.h
+@@ -26,7 +26,9 @@
+ #include "log.h"
+ #include <time.h>
+ #include "pico/mutex.h"
+-#ifdef LIB_PICO_CYW43_ARCH
++#if defined(LIB_PICO_CYW43_ARCH) || NETLINK_PPP
++/* NETLINK_PPP (CUBIX 0400Z_K80): network services over the PPP link to an
++ * external Wi-Fi module; see network_netlink.c */
+ #define WIFI_SUPPORT 1
+ #include "lwip/ip_addr.h"
+ #include "lwip/apps/sntp.h"
+@@ -538,6 +540,9 @@ void sshserver_who();
+ /* ssh_util.c */
+ void ssh_list_pkeys();
+ int ssh_create_pkey(const char* args);
++#if NETLINK_PPP
++int ssh_ensure_host_keys(void);
++#endif
+ int ssh_delete_pkey(const char* args);
+ int ssh_get_pkey(int index, char** buf_ptr, uint32_t* buf_size_ptr, const char** name_ptr);
+ #if WIFI_SUPPORT
+diff --git a/src/lwipopts_netlink.h b/src/lwipopts_netlink.h
+index 7bb9634..7628c2b 100644
+--- a/src/lwipopts_netlink.h
++++ b/src/lwipopts_netlink.h
+@@ -7,8 +7,11 @@
+ 
+    Deliberately small: IPv4 only, no Ethernet/ARP/DHCP (PPP's IPCP assigns
+    the address), no PPP authentication (the link is a wire inside the
+-   enclosure). C19 adds the HTTPS/SSH/MQTT options when those services move
+-   onto this link.
++   enclosure).
++
++   NETLINK_SERVICES (set by CMakeLists.txt for the firmware, not by the host
++   test) adds what Fanpico's services need over this link (C19): HTTPS
++   with TLS, MQTT and SNTP. Plain HTTP, Telnet and SNMP are not built.
+ */
+ 
+ #ifndef LWIPOPTS_NETLINK_H
+@@ -21,12 +24,16 @@
+ 
+ #define MEM_LIBC_MALLOC             0
+ #define MEM_ALIGNMENT               4
++#if NETLINK_SERVICES
++#define MEM_SIZE                    32768
++#else
+ #define MEM_SIZE                    16384
++#endif
+ #define MEMP_NUM_TCP_PCB            8
+ #define MEMP_NUM_TCP_PCB_LISTEN     4
+ #define MEMP_NUM_TCP_SEG            32
+ #define MEMP_NUM_UDP_PCB            4
+-#define MEMP_NUM_SYS_TIMEOUT        (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 4)
++#define MEMP_NUM_SYS_TIMEOUT        (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 8)
+ #define PBUF_POOL_SIZE              16
+ 
+ #define LWIP_IPV4                   1
+@@ -85,4 +92,49 @@
+ #define FSM_DEFTIMEOUT              2
+ #define FSM_DEFMAXTERMREQS          2
+ 
++#if NETLINK_SERVICES
++/* C19: Fanpico's services over the link. Values follow lwipopts.h (the
++ * Pico W build) except where noted. */
++#include <stdint.h>
++#include "fanpico-compile.h"
++#if !TLS_SUPPORT
++#error "NETLINK_PPP builds serve HTTPS only and need TLS_SUPPORT=1"
++#endif
++
++extern uint16_t fanpico_http_server_port;
++extern uint16_t fanpico_https_server_port;
++
++#define LWIP_ALTCP                        1
++#define LWIP_ALTCP_TLS                    1
++#define LWIP_ALTCP_TLS_MBEDTLS            1
++
++#define HTTPD_ENABLE_HTTPS                1
++#define HTTPD_FSDATA_FILE                 "fanpico_fsdata.c"
++#define HTTPD_SERVER_PORT                 fanpico_http_server_port
++#define HTTPD_SERVER_PORT_HTTPS           fanpico_https_server_port
++/* Off, unlike the Pico W build: httpd's pools are set up by httpd_init(),
++ * the plain-HTTP start-up, which this build never calls. */
++#define HTTPD_USE_MEM_POOL                0
++#define LWIP_HTTPD_FILE_STATE             1
++#define LWIP_HTTPD_SSI                    1
++#define LWIP_HTTPD_SSI_RAW                1
++#define LWIP_HTTPD_SSI_MULTIPART          1
++#define LWIP_HTTPD_SSI_INCLUDE_TAG        0
++#define LWIP_HTTPD_SSI_EXTENSIONS         ".shtml", ".xml", ".json", ".csv"
++
++/* SNMP is not built, but the configuration layout keeps its field size */
++#define SNMP_MAX_COMMUNITY_STR_LEN        32
++
++#define MQTT_OUTPUT_RINGBUF_SIZE          4096
++#define MQTT_REQ_MAX_IN_FLIGHT            32
++
++/* No DHCP on PPP: NTP servers come from the configuration only */
++#define SNTP_GET_SERVERS_FROM_DHCP        0
++#define SNTP_STARTUP_DELAY                1
++#define SNTP_STARTUP_DELAY_FUNC           (5000 + LWIP_RAND() % 4000)
++#define SNTP_MAX_SERVERS                  2
++void pico_set_system_time(long int sec);
++#define SNTP_SET_SYSTEM_TIME(sec)         pico_set_system_time(sec)
++#endif /* NETLINK_SERVICES */
++
+ #endif /* LWIPOPTS_NETLINK_H */
+diff --git a/src/mqtt.c b/src/mqtt.c
+index af1b93a..763b6c7 100644
+--- a/src/mqtt.c
++++ b/src/mqtt.c
+@@ -25,7 +25,7 @@
+ #include <assert.h>
+ #include "pico/stdlib.h"
+ #include "cJSON.h"
+-#ifdef LIB_PICO_CYW43_ARCH
++#if defined(LIB_PICO_CYW43_ARCH) || NETLINK_PPP
+ #include "pico/cyw43_arch.h"
+ #include "lwip/dns.h"
+ #include "lwip/apps/mqtt.h"
+@@ -194,6 +194,15 @@ static void incoming_fanpico_cmd(const u8_t *data, u16_t len)
+ 	cmd[l] = 0;
+ 
+ 
++#if NETLINK_PPP
++	/* CUBIX K80 (C19): nothing received over MQTT is acted on, whatever
++	 * the configuration says. That includes WRITE:VSENSOR, which would let
++	 * a broker feed a fake temperature into fan control. */
++	log_msg(LOG_NOTICE, "MQTT commands disabled in this build: '%s'",
++		mask_password_command(cmd, masked_cmd, sizeof(masked_cmd)));
++	return;
++#endif
++
+ 	/* Check if should be command allowed */
+ 	if (!cfg->mqtt_allow_scpi) {
+ 		if (strncasecmp(cmd, "WRITE:", 6)) {
+@@ -246,12 +255,14 @@ static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t f
+ 	}
+ }
+ 
++#if !NETLINK_PPP
+ static void mqtt_sub_request_cb(void *arg, err_t result)
+ {
+ 	if (result != ERR_OK) {
+ 		log_msg(LOG_WARNING, "MQTT failed to subscribe command topic: %d", result);
+ 	}
+ }
++#endif
+ 
+ static void mqtt_ha_sub_request_cb(void *arg, err_t result)
+ {
+@@ -268,6 +279,7 @@ static void mqtt_connection_cb(mqtt_client_t *client, void *arg, mqtt_connection
+ 		log_msg(LOG_INFO, "MQTT connected to %s:%u", ipaddr_ntoa(&mqtt_server_ip),
+ 			mqtt_server_port);
+ 		mqtt_set_inpub_callback(client, mqtt_incoming_publish_cb, mqtt_incoming_data_cb, arg);
++#if !NETLINK_PPP  /* netlink build (C19): commands are refused, so do not subscribe */
+ 		if (strlen(cfg->mqtt_cmd_topic) > 0) {
+ 			/* Subscribe to command topic */
+ 			log_msg(LOG_INFO, "MQTT subscribe to command topic: %s", cfg->mqtt_cmd_topic);
+@@ -277,6 +289,7 @@ static void mqtt_connection_cb(mqtt_client_t *client, void *arg, mqtt_connection
+ 				log_msg(LOG_WARNING, "MQTT subscribe failed: %d", err);
+ 			}
+ 		}
++#endif
+ 		if (strlen(cfg->mqtt_ha_discovery_prefix) > 0) {
+ 			/* Subscribe to Home Assistant Birth topic */
+ 			snprintf(mqtt_ha_birth_topic, sizeof(mqtt_ha_birth_topic), "%s/status",
+diff --git a/src/netlink.h b/src/netlink.h
+index a0ab57e..c222802 100644
+--- a/src/netlink.h
++++ b/src/netlink.h
+@@ -37,6 +37,12 @@ void netlink_poll(void);
+ void netlink_get_status(struct netlink_status *st);
+ const char *netlink_state_str(enum netlink_state s);
+ 
++/* lwIP is not thread-safe. Every lwIP call outside netlink_poll() must be
++ * made between these (recursive; the cyw43_arch_lwip_begin()/end() calls
++ * in Fanpico and its libraries map to them, see netlink_compat/). */
++void netlink_lwip_lock(void);
++void netlink_lwip_unlock(void);
++
+ /* Back-off between reconnect attempts: doubles from MIN to MAX. */
+ #ifndef NETLINK_RETRY_MIN_MS
+ #define NETLINK_RETRY_MIN_MS 1000
+diff --git a/src/netlink_compat/pico/cyw43_arch.h b/src/netlink_compat/pico/cyw43_arch.h
+new file mode 100644
+index 0000000..65b6248
+--- /dev/null
++++ b/src/netlink_compat/pico/cyw43_arch.h
+@@ -0,0 +1,25 @@
++/* pico/cyw43_arch.h stand-in for boards without the CYW43 radio
++   CUBIX K80 (C19): used only by NETLINK_PPP builds (0400Z_K80), where
++   CMakeLists.txt puts this directory ahead of the SDK's include paths.
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Fanpico, pico-sshd and pico-telnetd bracket lwIP calls with
++   cyw43_arch_lwip_begin()/end(), the radio driver's lwIP lock. On the
++   netlink build lwIP runs from the core0 loop (netlink_poll()), so the
++   same calls take netlink's recursive lwIP lock instead. Nothing else from
++   the radio driver is provided: code that needs the radio must not build.
++*/
++
++#ifndef NETLINK_COMPAT_CYW43_ARCH_H
++#define NETLINK_COMPAT_CYW43_ARCH_H 1
++
++/* The real header brings these in indirectly, and syslog.c relies on it */
++#include <stdlib.h>
++#include <string.h>
++#include "netlink.h"
++
++#define cyw43_arch_lwip_begin()  netlink_lwip_lock()
++#define cyw43_arch_lwip_end()    netlink_lwip_unlock()
++
++#endif /* NETLINK_COMPAT_CYW43_ARCH_H */
+diff --git a/src/netlink_ppp.c b/src/netlink_ppp.c
+index 0282586..e825bc5 100644
+--- a/src/netlink_ppp.c
++++ b/src/netlink_ppp.c
+@@ -112,10 +112,12 @@ void netlink_init(void)
+ 	status.retry_ms = NETLINK_RETRY_MIN_MS;
+ 
+ 	netlink_port_init();
++	netlink_lwip_lock();
+ 	lwip_init();
+ 
+ 	ppp = pppos_create(&ppp_netif, output_cb, status_cb, NULL);
+ 	if (!ppp) {
++		netlink_lwip_unlock();
+ 		NL_LOG("pppos_create failed");
+ 		return;
+ 	}
+@@ -125,6 +127,7 @@ void netlink_init(void)
+ 	ppp_set_default(ppp);
+ 	ppp_set_usepeerdns(ppp, 1);
+ 	dial();
++	netlink_lwip_unlock();
+ }
+ 
+ void netlink_poll(void)
+@@ -135,6 +138,7 @@ void netlink_poll(void)
+ 	if (!ppp)
+ 		return;
+ 
++	netlink_lwip_lock();
+ 	while ((n = netlink_port_read(buf, sizeof(buf))) > 0)
+ 		pppos_input(ppp, buf, n);
+ 
+@@ -142,6 +146,7 @@ void netlink_poll(void)
+ 
+ 	if (status.state == NETLINK_WAIT && (int32_t)(sys_now() - retry_at_ms) >= 0)
+ 		dial();
++	netlink_lwip_unlock();
+ }
+ 
+ void netlink_get_status(struct netlink_status *st)
+diff --git a/src/netlink_rp2.c b/src/netlink_rp2.c
+index 0db124f..b8274e5 100644
+--- a/src/netlink_rp2.c
++++ b/src/netlink_rp2.c
+@@ -20,6 +20,7 @@
+ #include "hardware/uart.h"
+ #include "hardware/irq.h"
+ #include "hardware/sync.h"
++#include "pico/mutex.h"
+ 
+ #include "lwip/sys.h"
+ 
+@@ -48,6 +49,22 @@ static volatile uint32_t tx_head, tx_tail;   /* head: loop writes; tail: IRQ rea
+ static volatile uint32_t rx_overruns;        /* ring full, or UART FIFO overrun */
+ static uint32_t tx_drops;
+ 
++/* lwIP lock: recursive, so lwIP callbacks running inside netlink_poll()
++ * can call code that takes it again. Core1 code that logs to syslog waits
++ * here while core0 is inside lwIP, as it waits on the radio driver's lock
++ * in the Pico W builds. */
++auto_init_recursive_mutex(lwip_mutex);
++
++void netlink_lwip_lock(void)
++{
++	recursive_mutex_enter_blocking(&lwip_mutex);
++}
++
++void netlink_lwip_unlock(void)
++{
++	recursive_mutex_exit(&lwip_mutex);
++}
++
+ 
+ /* lwIP NO_SYS hooks (the SDK's pico_lwip_nosys needs async_context,
+  * which this firmware does not use). */
+diff --git a/src/network.c b/src/network.c
+index 0068cf9..4d740a4 100644
+--- a/src/network.c
++++ b/src/network.c
+@@ -19,6 +19,8 @@
+    along with FanPico. If not, see <https://www.gnu.org/licenses/>.
+ */
+ 
++#if !NETLINK_PPP  /* NETLINK_PPP builds use network_netlink.c */
++
+ #include <stdio.h>
+ #include <time.h>
+ #include <assert.h>
+@@ -662,3 +664,4 @@ const char *network_ip()
+ #endif
+ }
+ 
++#endif /* !NETLINK_PPP */
+diff --git a/src/network_netlink.c b/src/network_netlink.c
+new file mode 100644
+index 0000000..5b7a0c7
+--- /dev/null
++++ b/src/network_netlink.c
+@@ -0,0 +1,304 @@
++/* network_netlink.c
++   CUBIX K80 (C19): Fanpico's network services over the PPP link to the
++   Wi-Fi module, for NETLINK_PPP builds (0400Z_K80). It provides the same
++   functions as network.c, which serves the Pico W radio and is not built
++   here.
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Security policy, enforced here and in sshd.c / mqtt.c whatever the
++   configuration says:
++   - HTTPS only. The status pages are read-only. Plain HTTP is never
++     started, and HTTPS needs a certificate and key in flash
++     (SYS:TLS:CERT, SYS:TLS:PKEY).
++   - SSH: public-key login only, always required; host keys are created on
++     first boot. Changes to settings are made over SSH (or USB).
++   - Telnet is removed entirely: no server, no SYS:TELNET commands. SNMP
++     is not built.
++   - MQTT: publish only, over TLS only; nothing received is acted on.
++   Who may reach HTTPS and SSH is limited by the Wi-Fi module's port
++   forwards (C20). SSH also honours its own allow-list (SYS:SSH:ACLS).
++*/
++
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++#include "pico/stdlib.h"
++#include "pico/aon_timer.h"
++
++#include "fanpico.h"
++
++#if NETLINK_PPP
++
++#include "lwip/dns.h"
++#include "lwip/apps/sntp.h"
++#include "lwip/apps/httpd.h"
++#include "util_net.h"
++#include "util_rp2.h"
++#include "syslog.h"
++#include "netlink.h"
++#include "netlink_port.h"
++
++uint16_t fanpico_http_server_port = HTTP_SERVER_DEFAULT_PORT;
++uint16_t fanpico_https_server_port = HTTPS_SERVER_DEFAULT_PORT;
++
++static bool network_started = false;
++static bool init_msg_sent = false;
++static uint32_t last_ups = 0;
++static absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(t_link_up, 0);
++
++
++static void start_sntp(void)
++{
++	int n = 0;
++
++	for (int i = 0; i < SNTP_MAX_SERVERS; i++) {
++		const ip_addr_t *ip = &cfg->ntp_servers[i];
++
++		ip_addr_copy(net_state->ntp_servers[i], *ip);
++		if (ip_addr_isany(ip))
++			continue;
++		log_msg(LOG_NOTICE, "NTP Server #%d: %s", i + 1, ipaddr_ntoa(ip));
++		sntp_setserver(i, ip);
++		n++;
++	}
++	if (n < 1) {
++		/* PPP has no DHCP to supply one */
++		log_msg(LOG_NOTICE, "NTP: no server configured, not started");
++		return;
++	}
++	sntp_init();
++}
++
++static void start_https(void)
++{
++	struct altcp_tls_config *tls_config;
++
++	if (cfg->https_port > 0)
++		fanpico_https_server_port = cfg->https_port;
++	if (!(tls_config = tls_server_config())) {
++		log_msg(LOG_ERR, "HTTPS not started: no TLS certificate and key"
++			" (load them with SYS:TLS:CERT and SYS:TLS:PKEY)");
++		return;
++	}
++	httpd_inits(tls_config);
++	http_set_ssi_handler(fanpico_ssi_handler, NULL, 0);
++	log_msg(LOG_NOTICE, "HTTPS server on port %u (plain HTTP disabled)",
++		fanpico_https_server_port);
++}
++
++void network_init()
++{
++	netlink_init();
++
++	netlink_lwip_lock();
++	if (cfg->ntp_active)
++		start_sntp();
++	if (cfg->http_active)
++		start_https();
++	if (cfg->telnet_active)
++		log_msg(LOG_NOTICE, "Telnet is removed from this build; setting ignored");
++	if (cfg->snmp_active)
++		log_msg(LOG_NOTICE, "SNMP is not available in this build");
++	if (cfg->ssh_active) {
++		log_msg(LOG_NOTICE, "SSH Server enabled");
++		sshserver_init();
++	}
++	netlink_lwip_unlock();
++
++	if (cfg->syslog_active)
++		ip_addr_copy(net_state->syslog_server, cfg->syslog_server);
++	network_started = true;
++}
++
++
++/* Mirror the link into net_state, which the status commands print. */
++static void update_net_state(const struct netlink_status *st)
++{
++	bool up = (st->state == NETLINK_UP);
++
++	if (up) {
++		ip_addr_set_ip4_u32(&net_state->ip, st->local_ip);
++		ip_addr_set_ip4_u32(&net_state->gateway, st->peer_ip);
++		ip_addr_set_ip4_u32(&net_state->netmask, 0xffffffffUL);
++		for (int i = 0; i < DNS_MAX_SERVERS; i++)
++			ip_addr_copy(net_state->dns_servers[i], *dns_getserver(i));
++	} else {
++		ip_addr_set_zero(&net_state->ip);
++		ip_addr_set_zero(&net_state->gateway);
++		ip_addr_set_zero(&net_state->netmask);
++	}
++	if (net_state->netif_up != up) {
++		net_state->netif_up = up;
++		net_state->wifi_status_change = get_absolute_time();
++	}
++	net_state->wifi_status = st->state;
++}
++
++static void mqtt_poll(void)
++{
++	static absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(publish_status_t, 0);
++	static absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(publish_temp_t, 0);
++	static absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(publish_vsensor_t, 0);
++	static absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(publish_rpm_t, 0);
++	static absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(publish_duty_t, 0);
++	static absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(reconnect_t, 0);
++
++	if (!fanpico_mqtt_client_active())
++		return;
++
++	/* No fanpico_mqtt_scpi_command(): nothing received is acted on. */
++	if (cfg->mqtt_status_interval > 0 &&
++	    time_passed(&publish_status_t, cfg->mqtt_status_interval * 1000))
++		fanpico_mqtt_publish();
++	if (cfg->mqtt_temp_interval > 0 &&
++	    time_passed(&publish_temp_t, cfg->mqtt_temp_interval * 1000))
++		fanpico_mqtt_publish_temp();
++	if (cfg->mqtt_vsensor_interval > 0 &&
++	    time_passed(&publish_vsensor_t, cfg->mqtt_vsensor_interval * 1000))
++		fanpico_mqtt_publish_vsensor();
++	if (cfg->mqtt_rpm_interval > 0 &&
++	    time_passed(&publish_rpm_t, cfg->mqtt_rpm_interval * 1000))
++		fanpico_mqtt_publish_rpm();
++	if (cfg->mqtt_duty_interval > 0 &&
++	    time_passed(&publish_duty_t, cfg->mqtt_duty_interval * 1000))
++		fanpico_mqtt_publish_duty();
++	if (time_passed(&reconnect_t, 1000))
++		fanpico_mqtt_reconnect();
++}
++
++void network_poll()
++{
++	static absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(uptime_t, 0);
++	struct netlink_status st;
++
++	if (!network_started)
++		return;
++
++	netlink_poll();
++	netlink_get_status(&st);
++	update_net_state(&st);
++	if (st.ups != last_ups) {
++		last_ups = st.ups;
++		t_link_up = get_absolute_time();
++	}
++	if (st.ups < 1)
++		return;
++
++	/* First link-up: give the module a moment, then start MQTT */
++	if (!init_msg_sent && time_passed(&t_link_up, 2000)) {
++		init_msg_sent = true;
++		log_msg(LOG_INFO, "Network initialization complete.%s",
++			(rebooted_by_watchdog ? " [Rebooted by watchdog]" : ""));
++		if (strlen(cfg->mqtt_server) > 0) {
++			if (cfg->mqtt_tls)
++				fanpico_setup_mqtt_client();
++			else
++				log_msg(LOG_ERR, "MQTT not started: TLS is required in this"
++					" build (SYS:MQTT:TLS 1)");
++		}
++	}
++	if (time_passed(&uptime_t, 3600 * 1000)) {
++		uint32_t secs = to_us_since_boot(get_absolute_time()) / 1000000;
++		uint32_t mins =  secs / 60;
++		uint32_t hours = mins / 60;
++		uint32_t days = hours / 24;
++
++		syslog_msg(LOG_INFO, "Uptime: %lu days %02lu:%02lu:%02lu%s",
++			days, hours % 24, mins % 60, secs % 60,
++			(rebooted_by_watchdog ? " [Rebooted by watchdog]" : ""));
++	}
++	mqtt_poll();
++}
++
++const char *network_ip()
++{
++	static char ip_str[16 + 1];
++
++	if (ip_addr_isany(&net_state->ip))
++		return NULL;
++	return ipaddr_ntoa_r(&net_state->ip, ip_str, sizeof(ip_str));
++}
++
++void pico_set_system_time(long int sec)
++{
++	struct timespec ts;
++	struct tm *ntp, ntp_r;
++	time_t ntp_time = sec;
++
++	if (!(ntp = localtime_r(&ntp_time, &ntp_r)))
++		return;
++	time_t_to_timespec(ntp_time, &ts);
++	if (aon_timer_is_running())
++		aon_timer_set_time(&ts);
++	else
++		aon_timer_start(&ts);
++	log_msg(LOG_NOTICE, "SNTP Set System time: %s", asctime(ntp));
++}
++
++
++/* The SYS:WIFI commands talk to the radio on a Pico W. Here the radio is
++ * on the module, so they report the PPP link instead. */
++
++bool wifi_get_auth_type(const char *name, uint32_t *type)
++{
++	(void)name;
++	if (type)
++		*type = 0;
++	printf("Wi-Fi settings live on the Wi-Fi module in this build\n");
++	return false;
++}
++
++const char* wifi_auth_type_name(uint32_t type)
++{
++	(void)type;
++	return "n/a (Wi-Fi module)";
++}
++
++const char* wifi_link_status_text(int status)
++{
++	return netlink_state_str((enum netlink_state)status);
++}
++
++void wifi_status()
++{
++	struct netlink_status st;
++
++	netlink_get_status(&st);
++	printf("%s\n", netlink_state_str(st.state));
++}
++
++void wifi_info_display()
++{
++	struct netlink_status st;
++
++	netlink_get_status(&st);
++	printf("Network link: PPP to the Wi-Fi module (UART%d, %u baud)\n",
++		NETLINK_UART, NETLINK_BAUD);
++	printf("       State: %s (up %lu times, dropped %lu times, %lu bytes lost)\n",
++		netlink_state_str(st.state), (unsigned long)st.ups,
++		(unsigned long)st.drops, (unsigned long)netlink_port_overruns());
++	printf("  IP Address: %s\n", ipaddr_ntoa(&net_state->ip));
++	printf("        Peer: %s\n", ipaddr_ntoa(&net_state->gateway));
++	printf(" DNS Servers: %s", ipaddr_ntoa(&net_state->dns_servers[0]));
++	for (int i = 1; i < DNS_MAX_SERVERS; i++) {
++		if (!ip_addr_isany(&net_state->dns_servers[i]))
++			printf(", %s", ipaddr_ntoa(&net_state->dns_servers[i]));
++	}
++	printf("\n");
++	printf(" NTP Servers: %s", ipaddr_ntoa(&net_state->ntp_servers[0]));
++	for (int i = 1; i < SNTP_MAX_SERVERS; i++) {
++		if (!ip_addr_isany(&net_state->ntp_servers[i]))
++			printf(", %s", ipaddr_ntoa(&net_state->ntp_servers[i]));
++	}
++	printf("\n");
++	printf("  Log Server: %s\n", ipaddr_ntoa(&net_state->syslog_server));
++}
++
++void wifi_rejoin()
++{
++	printf("The link redials by itself; Wi-Fi is joined by the module\n");
++}
++
++
++#endif /* NETLINK_PPP */
+diff --git a/src/ssh_util.c b/src/ssh_util.c
+index 951d468..0b258e2 100644
+--- a/src/ssh_util.c
++++ b/src/ssh_util.c
+@@ -66,6 +66,59 @@ static const ssh_pkey_alg_t pkey_algorithms[] = {
+ };
+ 
+ 
++#if NETLINK_PPP
++/* CUBIX K80 (C19): create the SSH host keys on first boot, so SSH works
++ * without a console step. Only fast key types are made (no RSA). Each new
++ * key's fingerprint is logged: compare it with what the SSH client shows
++ * on the first connection. Returns the number of keys created. */
++int ssh_ensure_host_keys(void)
++{
++	static const char *first_boot_keys[] = { "ed25519", "ecdsa", NULL };
++	const size_t buf_size = 4096;
++	char fp[64];
++	int created = 0;
++
++	for (int k = 0; first_boot_keys[k]; k++) {
++		for (int i = 0; pkey_algorithms[i].name; i++) {
++			const ssh_pkey_alg_t *alg = &pkey_algorithms[i];
++			byte *buf;
++			int res;
++
++			if (strcmp(alg->name, first_boot_keys[k]))
++				continue;
++			if (flash_file_size(alg->filename) > 0)
++				break;	/* already have one */
++
++			if (!(buf = calloc(1, buf_size))) {
++				log_msg(LOG_ERR, "SSH host key: out of memory");
++				return created;
++			}
++			res = alg->create_key(buf, buf_size);
++			if (res > 0) {
++				int len = res;
++				res = flash_write_file((const char*)buf, len, alg->filename);
++				if (res) {
++					log_msg(LOG_ERR, "SSH host key: failed to save %s key (%d)",
++						alg->name, res);
++				} else {
++					created++;
++					log_msg(LOG_NOTICE, "SSH host key created: %s SHA256:%s",
++						alg->name,
++						ssh_server_get_pubkey_hash(buf, len, fp, sizeof(fp)));
++				}
++			} else {
++				log_msg(LOG_ERR, "SSH host key: failed to generate %s key (%d)",
++					alg->name, res);
++			}
++			free(buf);
++			break;
++		}
++	}
++	return created;
++}
++#endif /* NETLINK_PPP */
++
++
+ void ssh_list_pkeys()
+ {
+ 	char *buf = NULL;
+diff --git a/src/sshd.c b/src/sshd.c
+index 9b56fcf..018ef50 100644
+--- a/src/sshd.c
++++ b/src/sshd.c
+@@ -106,6 +106,11 @@ void sshserver_init()
+ 		return;
+ 	}
+ 
++#if NETLINK_PPP
++	/* C19: first boot creates the host keys (fingerprints go to the log) */
++	ssh_ensure_host_keys();
++#endif
++
+ 	/* Load SSH server private keys */
+ 	i = 0;
+ 	while ((res = ssh_get_pkey(i++, &buf, &buf_size, &alg_name)) >= 0) {
+@@ -133,6 +138,31 @@ void sshserver_init()
+ 		return;
+ 	}
+ 
++#if NETLINK_PPP
++	/* CUBIX K80 (C19) policy: public-key login only, and always required.
++	 * The password user and the ssh_auth setting are ignored. Without at
++	 * least one configured key there is no way in, so do not start. */
++	int nkeys = 0;
++	for (int i = 0; i < SSH_MAX_PUB_KEYS; i++) {
++		const struct ssh_public_key *k = &cfg->ssh_pub_keys[i];
++		if (k->pubkey_size < 1 || strlen(k->username) < 1)
++			continue;
++		ssh_users[nkeys].type = WOLFSSH_USERAUTH_PUBLICKEY;
++		ssh_users[nkeys].username = k->username;
++		ssh_users[nkeys].auth = k->pubkey;
++		ssh_users[nkeys].auth_len = k->pubkey_size;
++		nkeys++;
++	}
++	if (nkeys < 1) {
++		log_msg(LOG_ERR, "SSH server not started: no public keys configured"
++			" (password login is disabled in this build)");
++		free(ssh_users);
++		ssh_users = NULL;
++		return;
++	}
++	log_msg(LOG_NOTICE, "SSH: public-key login only, %d key(s)", nkeys);
++	ssh_srv->auth_enabled = true;
++#else
+ 	/* Add password authenticated user */
+ 	ssh_users[0].type = WOLFSSH_USERAUTH_PASSWORD;
+ 	ssh_users[0].username = cfg->ssh_user;
+@@ -147,8 +177,10 @@ void sshserver_init()
+ 		ssh_users[i].auth_len = k->pubkey_size;
+ 	}
+ 
+-	/* Configure other SSH server settings */
+ 	ssh_srv->auth_enabled = cfg->ssh_auth;
++#endif
++
++	/* Configure other SSH server settings */
+ 	ssh_srv->auth_cb_ctx = (void*)ssh_users;
+ 	ssh_srv->banner = ssh_banner;
+ 	ssh_srv->log_cb = log_msg;
+-- 
+2.43.0
+

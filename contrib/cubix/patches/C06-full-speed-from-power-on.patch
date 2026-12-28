@@ -1,0 +1,765 @@
+From cfa3cd8417f042162fca4b01044feb6f0533449f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 21:08:10 +0000
+Subject: [PATCH] CUBIX K80 C06: fans at full speed from power-on
+
+These Delta fans stop at 0% PWM duty. Upstream start-up hands each fan
+pin to a fresh PWM slice (compare value 0) and then writes 0% to every
+fan, so the fans see 0% from the PWM set-up until core1's first
+update_outputs(), even though the K80 configuration fixes them at 100%.
+
+K80 profiles only (CUBIX_K80_PROFILE); stock builds are unchanged and
+their object code is identical to upstream (148/148, 552/552).
+
+- setup_pwm_outputs(): start the slice at 100% (top + 1), wait two PWM
+  periods for the double-buffered compare value, then hand the pins over.
+- boot_pwm_outputs(): the PWM set-up plus FAN_BOOT_DUTY (100%) to every
+  fan instead of 0%; setup() calls it.
+- presetup_pwm_outputs(): output latch high before the driver is
+  enabled (the old order drove a short low pulse; found by the test).
+- clear_state(): reported fan duty starts at FAN_BOOT_DUTY, so with the
+  K80 default (fixed 100%) the first update writes nothing.
+
+Test: pwm_boot_test.sh runs the real src/pwm.c on a worst-case model of
+the RP2350 GPIO/PWM hardware for 0400Z_K80, 0804D_K80 and stock 0804D:
+21/21. No fan output below 100% from reset to the first update; stock
+still dips (the model finds it). Mutations: 8 of 8 caught (1-4 failures
+each).
+
+Builds: 0 warnings; 0400Z_K80 text 903,388 (+432), bss unchanged.
+run_tests.sh exits 0 (237 ok). Not run on hardware: scope the PWM line
+through power-on, reset, BOOTSEL and a blank board.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J5U3mq5doTkYEitckSgG6K
+---
+ contrib/cubix/README.md                       |   6 +
+ .../docs/C06-Full-Speed-From-Power-On.md      | 112 +++++++
+ contrib/cubix/pwm_boot_sim.c                  | 281 ++++++++++++++++++
+ contrib/cubix/pwm_boot_test.sh                |  38 +++
+ contrib/cubix/run_tests.sh                    |   5 +
+ contrib/cubix/stubs_pwm/hardware/clocks.h     |   7 +
+ contrib/cubix/stubs_pwm/hardware/gpio.h       |  12 +
+ contrib/cubix/stubs_pwm/hardware/pwm.h        |  20 ++
+ contrib/cubix/stubs_pwm/pico/mutex.h          |   5 +
+ contrib/cubix/stubs_pwm/pico/stdlib.h         |  16 +
+ src/fanpico.c                                 |  10 +
+ src/fanpico.h                                 |   5 +
+ src/pwm.c                                     |  39 +++
+ 13 files changed, 556 insertions(+)
+ create mode 100644 contrib/cubix/docs/C06-Full-Speed-From-Power-On.md
+ create mode 100644 contrib/cubix/pwm_boot_sim.c
+ create mode 100755 contrib/cubix/pwm_boot_test.sh
+ create mode 100644 contrib/cubix/stubs_pwm/hardware/clocks.h
+ create mode 100644 contrib/cubix/stubs_pwm/hardware/gpio.h
+ create mode 100644 contrib/cubix/stubs_pwm/hardware/pwm.h
+ create mode 100644 contrib/cubix/stubs_pwm/pico/mutex.h
+ create mode 100644 contrib/cubix/stubs_pwm/pico/stdlib.h
+
+diff --git a/contrib/cubix/README.md b/contrib/cubix/README.md
+index 75ea9ef..1fca92d 100644
+--- a/contrib/cubix/README.md
++++ b/contrib/cubix/README.md
+@@ -31,6 +31,7 @@ is still required.
+ | C24 | Renewal survives reboots and outages: each renewed certificate saved to flash; an expired one renewed with a token signed by the same key (step-ca `allowRenewalAfterExpiry`) | `src/tls_renew.c`, `renew_test/`, `docs/` |
+ | C25 | Grounding and power domains: one ground reference (USB, or floating with Wi-Fi), no bond to the Cubix; CUBIX fan-port findings; meter checks; SAFE-01 isolation requirement | `docs/` |
+ | C21 | Wi-Fi module firmware (ESP32-C3, ESP-IDF v5.4): PPP server to the RP2350, outbound NAT, HTTPS/SSH forwards only from the allow-list with the client address kept, no direct route to 10.42.0.x; USB console | `wifi_module/`, `docs/` |
++| C06 | Fans at full speed from power-on: the K80 profiles keep every fan PWM output at 100% through the PWM set-up until the first `update_outputs()` (these fans stop at 0%); no low pulse in the pre-setup either | `src/pwm.c`, `src/fanpico.c`, `pwm_boot_sim.c`, `docs/` |
+ 
+ `contrib/cubix/upstream/` holds a patch for upstream fanpico, prepared
+ from C22: MQTT broker verification with an optional `SYS:MQTT:CA`. It
+@@ -67,5 +68,10 @@ HTTPS certificate from a real step-ca over the PPP link and checks that
+ new connections get each new certificate while an open session keeps
+ working. It needs the `step` and `step-ca` binaries (`STEP_BIN_DIR`).
+ 
++`contrib/cubix/pwm_boot_test.sh` (run by `run_tests.sh`) runs the real
++`src/pwm.c` on a model of the RP2350's GPIO and PWM hardware and checks
++that in the K80 profiles no fan output drops below 100% from reset to the
++first `update_outputs()` (C06).
++
+ `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
+ from datasheet values; it exits non-zero if a check fails.
+diff --git a/contrib/cubix/docs/C06-Full-Speed-From-Power-On.md b/contrib/cubix/docs/C06-Full-Speed-From-Power-On.md
+new file mode 100644
+index 0000000..a17a9ee
+--- /dev/null
++++ b/contrib/cubix/docs/C06-Full-Speed-From-Power-On.md
+@@ -0,0 +1,112 @@
++# C06: Fans at full speed from power-on
++
++CUBIX four-K80 cooling controller, iteration C06. Draft, 2026-12-11.
++**Not flashed or built into hardware.** SAFE-01 (the independent power
++cutoff) is still required and is not affected by anything here.
++
++## The problem
++
++The Delta fans on this controller **stop** at 0% PWM duty and run at full
++speed on an open PWM wire. Upstream fanpico writes 0% to every fan output
++during start-up:
++
++1. `presetup_pwm_outputs()` drives the PWM pins high (100%) early in
++   `setup()`. Good.
++2. Later, `setup_pwm_outputs()` hands each pin to its PWM slice **before**
++   setting the slice up. A fresh slice has a compare value of 0, so the
++   pin drops to 0% at once.
++3. `setup()` then writes 0% to every fan.
++4. The fans stay at 0% until core1's first `update_outputs()` applies the
++   configuration: after the 1-Wire set-up, the core1 start and the first
++   sensor reads.
++
++The K80 profiles' configuration already fixes the fans at 100% (C03), but
++that only takes effect at step 4. The board's pull-ups (PROT-04) cover a
++blank, resetting or bootloader-mode chip, but they cannot help while the
++firmware drives the pin low.
++
++## The change
++
++All of it is behind `#if CUBIX_K80_PROFILE`, so it applies to `0400Z_K80`
++and `0804D_K80` only. Stock builds are unchanged: their object code is
++identical to upstream (148/148 objects for the Pico 2, 552/552 for the
++Pico 2 W).
++
++| Where | Change |
++|---|---|
++| `pwm.c`, `setup_pwm_outputs()` | Set the slice up first: `pwm_init()` stopped, both channels at 100% (`top + 1`), start it, wait two PWM periods (80 µs) so the double-buffered compare value is in effect, and only then give the pins to the slice |
++| `pwm.c`, `boot_pwm_outputs()` (new) | `setup_pwm_outputs()`, `setup_pwm_inputs()`, then `FAN_BOOT_DUTY` (100%) to every fan instead of 0% |
++| `pwm.c`, `presetup_pwm_outputs()` | Set the output latch high before enabling the pin driver. `gpio_init()` leaves the latch at 0, so the old order drove a short low pulse (a few CPU cycles per pin) |
++| `fanpico.c`, `setup()` | Calls `boot_pwm_outputs()` |
++| `fanpico.c`, `clear_state()` | The reported fan duty starts at `FAN_BOOT_DUTY`, matching the outputs. With the K80 default (fixed 100%), `update_outputs()` then sees no change and writes nothing |
++| `fanpico.h` | `FAN_BOOT_DUTY` (100%) and the `boot_pwm_outputs()` prototype |
++
++The configuration still has full control once core1 runs: a configuration
++that asks for less than 100% is written at the first `update_outputs()`.
++
++## Tests
++
++### `pwm_boot_test.sh`: 21 checks
++
++It runs the real `src/pwm.c`, built for each profile, on a model of the
++RP2350's GPIO and PWM hardware. After every hardware call, the model
++records each fan output's duty cycle. Where the datasheet leaves room,
++the model takes the worst case:
++- a new compare value takes effect only at the next counter wrap, even
++  while the slice is stopped;
++- a stopped slice outputs high only if its compare value is above its
++  counter;
++- an undriven pin reads as 100% (the board pull-up).
++
++| Profile | Checks |
++|---|---|
++| `0400Z_K80`, `0804D_K80` (8 each) | 100% after reset and after `presetup_pwm_outputs()` with no low pulse; no fan below 100% at any moment through `boot_pwm_outputs()` and 2 s of waiting for core1; afterwards every pin on its running slice at 25 kHz; the configuration still sets 40% when asked; the K80 default configuration asks for exactly `FAN_BOOT_DUTY` |
++| Stock `0804D` (3) | 100% after reset; the unchanged code still has the short low pulse, then drops to 0% in `setup_pwm_outputs()` (this shows the model finds the dip C06 removes) |
++| Source (2) | `setup()` calls `boot_pwm_outputs()`, and `clear_state()` starts at `FAN_BOOT_DUTY`, both under the K80 guard |
++
++The last two are text checks of `fanpico.c`: the model cannot run
++`setup()` or `clear_state()`, which need the whole firmware.
++
++**Mutation checks** (each change made to a copy of `src/`, test run):
++
++| Mutation | Failed checks |
++|---|---|
++| No wait before handing the pins to the slice | 2 |
++| Pins handed to the slice before it is set up (the stock order) | 2 |
++| Slice started without the 100% level | 2 |
++| Boot write back to 0% | 2 |
++| `presetup_pwm_outputs()` back to the stock order | 3 |
++| `FAN_BOOT_DUTY` set to 0 | 4 |
++| `setup()` back to the stock sequence | 1 |
++| `clear_state()` back to 0 | 1 |
++
++### Builds and `run_tests.sh`
++
++| Build | Result |
++|---|---|
++| `0400Z_K80` (RP2350-Zero) | 0 warnings; text 903,388 bytes (+432 over C24), bss 120,740 (unchanged) |
++| `0804D_K80` (Pico 2) | 0 warnings |
++| Stock 0804D, Pico 2 and Pico 2 W | 0 warnings; object code identical to upstream |
++
++`run_tests.sh` gained step 13. Result: exit code 0, 237 "ok" lines.
++
++## Not tested, and limits
++
++- **No hardware.** The exit check from the design review still stands:
++  put a scope on a fan PWM line from power-on, through reset, BOOTSEL and
++  a blank board, on the real module, and watch the fan's speed too.
++- **The model is a model.** It follows the datasheet's behaviour, taking
++  the worst case where the datasheet leaves room, but it is not the chip.
++- **Before the firmware runs** (reset, BOOTSEL, a blank or dead chip), the
++  fans rely on the board's pull-ups (PROT-04). That is hardware, unchanged
++  here.
++- **A watchdog reboot** takes the same path, so it is covered by the same
++  code; it was not run separately.
++- **Start-up current:** all fans now start at full speed together, as they
++  already did on power-up through the pull-ups. The supply and eFuse
++  budget (C17) must allow it; fan start-up current is still an open item.
++
++## Next
++
++Still open: C07 (`OK`/`FAULT` line), the GP26 heartbeat, SAFE-01, the
++module BOM row and power check, and the hardware items in the session log.
+diff --git a/contrib/cubix/pwm_boot_sim.c b/contrib/cubix/pwm_boot_sim.c
+new file mode 100644
+index 0000000..7500930
+--- /dev/null
++++ b/contrib/cubix/pwm_boot_sim.c
+@@ -0,0 +1,281 @@
++/* pwm_boot_sim.c - C06: fan PWM outputs from power-on to the first update
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Runs the real src/pwm.c (built for a board profile) on a model of the
++   RP2350's GPIO and PWM hardware and records every fan output's duty
++   cycle after every hardware call, from reset until the firmware hands
++   the outputs to the configuration.
++
++   The model takes the worst case where the datasheet leaves room:
++   - a slice's compare value (CC) is double-buffered: a new value only
++     takes effect at the next counter wrap, also while the slice is
++     disabled (so a disabled slice keeps its old value);
++   - a pin under PWM control outputs (counter < CC); a disabled slice
++     after pwm_init() has counter 0, so it outputs high only if CC > 0;
++   - a pin not driven by the chip (after reset, or an input) reads as
++     100%: the board's pull-up on the fan PWM line (PROT-04), and these
++     Delta fans run at full speed on an open PWM wire.
++
++   Usage: pwm_boot_sim k80|stock */
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include "pico/stdlib.h"
++#include "hardware/gpio.h"
++#include "hardware/pwm.h"
++#include "hardware/clocks.h"
++#include "fanpico.h"
++
++extern uint8_t fan_gpio_pwm_map[FAN_MAX_COUNT];   /* src/pwm.c */
++
++#define NPINS   30
++#define NSLICES 12
++#define CLK_HZ  150000000ull
++
++static uint64_t now_ns;   /* model time */
++
++static struct { enum gpio_function fn; bool oe, out; } pin[NPINS];
++static struct {
++	bool enabled, phase_correct;
++	uint16_t top, ctr;
++	uint16_t cc[2], cc_next[2];
++	uint64_t next_wrap_ns;
++} sl[NSLICES];
++
++static int watching;               /* recording the boot window */
++static float min_duty[FAN_MAX_COUNT];
++static char first_dip[200];
++
++static uint64_t period_ns(int s)
++{
++	return (uint64_t)(sl[s].top + 1) * (sl[s].phase_correct ? 2 : 1) * 1000000000ull / CLK_HZ;
++}
++
++static float pin_duty(uint p)
++{
++	if (pin[p].fn == GPIO_FUNC_PWM) {
++		int s = (p >> 1) % NSLICES, ch = p & 1;
++		uint32_t cc = sl[s].cc[ch], full = (uint32_t)sl[s].top + 1;
++		if (!sl[s].enabled)
++			return cc > sl[s].ctr ? 100.0f : 0.0f;
++		return cc >= full ? 100.0f : 100.0f * cc / full;
++	}
++	if (pin[p].fn == GPIO_FUNC_SIO && pin[p].oe)
++		return pin[p].out ? 100.0f : 0.0f;
++	return 100.0f;   /* not driven: board pull-up, full speed */
++}
++
++static void observe(const char *what)
++{
++	if (!watching)
++		return;
++	for (int i = 0; i < FAN_COUNT; i++) {
++		float d = pin_duty(fan_gpio_pwm_map[i]);
++		if (d < min_duty[i]) {
++			if (!first_dip[0])
++				snprintf(first_dip, sizeof(first_dip), "fan%d at %.1f%% after %s (t=%.1f us)",
++					 i + 1, d, what, now_ns / 1000.0);
++			min_duty[i] = d;
++		}
++	}
++}
++
++/* time passes: running slices wrap and load their buffered CC */
++static void advance(uint64_t ns, const char *what)
++{
++	uint64_t end = now_ns + ns;
++	for (;;) {
++		uint64_t next = end;
++		for (int s = 0; s < NSLICES; s++)
++			if (sl[s].enabled && sl[s].next_wrap_ns < next)
++				next = sl[s].next_wrap_ns;
++		now_ns = next;
++		for (int s = 0; s < NSLICES; s++)
++			if (sl[s].enabled && sl[s].next_wrap_ns <= now_ns) {
++				sl[s].cc[0] = sl[s].cc_next[0];
++				sl[s].cc[1] = sl[s].cc_next[1];
++				sl[s].next_wrap_ns += period_ns(s);
++			}
++		observe(what);
++		if (now_ns >= end)
++			break;
++	}
++}
++
++static void hw_call(const char *what)
++{
++	observe(what);
++	advance(100, what);   /* each register access takes a little time */
++}
++
++/* ---- Pico SDK, modelled ---- */
++absolute_time_t get_absolute_time(void) { return now_ns / 1000; }
++void busy_wait_us(uint64_t us) { advance(us * 1000, "busy_wait_us"); }
++void busy_wait_ms(uint32_t ms) { advance((uint64_t)ms * 1000000, "busy_wait_ms"); }
++
++void gpio_init(uint g) { pin[g].fn = GPIO_FUNC_SIO; pin[g].oe = false; pin[g].out = false; hw_call("gpio_init"); }
++void gpio_set_dir(uint g, bool out) { pin[g].oe = out; hw_call("gpio_set_dir"); }
++void gpio_put(uint g, bool v) { pin[g].out = v; hw_call("gpio_put"); }
++void gpio_set_function(uint g, enum gpio_function fn) { pin[g].fn = fn; hw_call("gpio_set_function"); }
++
++pwm_config pwm_get_default_config(void)
++{
++	pwm_config c = { false, 1.0f, 0xffff, PWM_DIV_FREE_RUNNING };
++	return c;
++}
++void pwm_config_set_clkdiv(pwm_config *c, float d) { c->clkdiv = d; }
++void pwm_config_set_clkdiv_mode(pwm_config *c, enum pwm_clkdiv_mode m) { c->div_mode = m; }
++void pwm_config_set_phase_correct(pwm_config *c, bool p) { c->phase_correct = p; }
++void pwm_config_set_wrap(pwm_config *c, uint16_t w) { c->top = w; }
++uint pwm_gpio_to_slice_num(uint g) { return (g >> 1) % NSLICES; }
++uint pwm_gpio_to_channel(uint g) { return g & 1; }
++
++void pwm_set_enabled(uint s, bool e)
++{
++	if (e && !sl[s].enabled)
++		sl[s].next_wrap_ns = now_ns + period_ns(s);
++	sl[s].enabled = e;
++	hw_call("pwm_set_enabled");
++}
++
++/* as the SDK: disable, counter 0, CC 0, top and divider, then start */
++void pwm_init(uint s, pwm_config *c, bool start)
++{
++	sl[s].enabled = false;
++	sl[s].ctr = 0;
++	sl[s].cc_next[0] = sl[s].cc_next[1] = 0;   /* buffered (worst case) */
++	sl[s].top = c->top;
++	sl[s].phase_correct = c->phase_correct;
++	hw_call("pwm_init");
++	if (start)
++		pwm_set_enabled(s, true);
++}
++
++void pwm_set_gpio_level(uint g, uint16_t level)
++{
++	sl[(g >> 1) % NSLICES].cc_next[g & 1] = level;
++	hw_call("pwm_set_gpio_level");
++}
++void pwm_set_counter(uint s, uint16_t c) { sl[s].ctr = c; hw_call("pwm_set_counter"); }
++uint16_t pwm_get_counter(uint s) { return sl[s].ctr; }
++
++/* ---- the rest of src/pwm.c's dependencies ---- */
++void log_msg(int priority, const char *format, ...) { (void)priority; (void)format; }
++double sensor_get_duty(const struct temp_map *map, double temp) { (void)map; return temp; }
++float filter(enum signal_filter_types filter, void *ctx, float input) { (void)filter; (void)ctx; return input; }
++
++/* ---- the test ---- */
++static int failures;
++static void check(const char *what, int ok)
++{
++	printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
++	if (!ok) failures++;
++}
++
++static void reset_chip(void)
++{
++	memset(pin, 0, sizeof(pin));
++	for (int p = 0; p < NPINS; p++)
++		pin[p].fn = GPIO_FUNC_NULL;
++	memset(sl, 0, sizeof(sl));
++	now_ns = 0;
++	first_dip[0] = 0;
++	for (int i = 0; i < FAN_MAX_COUNT; i++)
++		min_duty[i] = 100.0f;
++}
++
++static float min_all(void)
++{
++	float m = 100.0f;
++	for (int i = 0; i < FAN_COUNT; i++)
++		if (min_duty[i] < m)
++			m = min_duty[i];
++	return m;
++}
++
++int main(int argc, char **argv)
++{
++	int k80 = argc > 1 && !strcmp(argv[1], "k80");
++
++	printf("pwm_boot_sim: board %s, %d fans\n", FANPICO_MODEL, FAN_COUNT);
++	reset_chip();
++	watching = 1;
++	observe("reset");
++	check("after reset, before any firmware: every fan PWM line at 100% (board pull-up)", min_all() >= 100.0f);
++
++	presetup_pwm_outputs();
++#if CUBIX_K80_PROFILE
++	check("presetup_pwm_outputs(): every fan PWM line driven high (100%), no low pulse", min_all() >= 100.0f);
++#else
++	check("stock profile (unchanged): presetup_pwm_outputs() drives a short low pulse first",
++	      min_all() == 0.0f);
++	first_dip[0] = 0;
++	for (int i = 0; i < FAN_MAX_COUNT; i++)
++		min_duty[i] = 100.0f;
++#endif
++
++#if CUBIX_K80_PROFILE
++	if (!k80) { printf("FAIL  built for a K80 profile, run as stock\n"); return 1; }
++	check("FAN_BOOT_DUTY is 100%", FAN_BOOT_DUTY == 100.0f);
++	advance(500000000, "setup() before the PWM set-up");   /* config load, display, network */
++	boot_pwm_outputs();
++	advance(2000000000, "time to core1's first update_outputs()");
++	if (first_dip[0])
++		printf("      first dip: %s\n", first_dip);
++	check("boot_pwm_outputs() and the wait for the first update: no fan output ever below 100%",
++	      min_all() >= 100.0f);
++	{
++		int all_pwm = 1, all_25k = 1;
++		for (int i = 0; i < FAN_COUNT; i++) {
++			uint p = fan_gpio_pwm_map[i];
++			int s = (p >> 1) % NSLICES;
++			all_pwm &= pin[p].fn == GPIO_FUNC_PWM && sl[s].enabled;
++			all_25k &= period_ns(s) == 40000;
++		}
++		check("afterwards every fan pin is on its running PWM slice", all_pwm);
++		check("  ...at 25 kHz (phase-correct, top 2999 at 150 MHz)", all_25k);
++	}
++	watching = 0;
++	for (int i = 0; i < FAN_COUNT; i++)
++		set_pwm_duty_cycle(i, 40.0f);
++	advance(100000, "settle");
++	{
++		int ok = 1;
++		for (int i = 0; i < FAN_COUNT; i++) {
++			float d = pin_duty(fan_gpio_pwm_map[i]);
++			ok &= d > 39.9f && d < 40.1f;
++		}
++		check("the configuration still controls the fans afterwards (40% written, 40% out)", ok);
++	}
++	{
++		/* the K80 default: fans fixed at 100%. With fan_duty_prev at
++		   FAN_BOOT_DUTY, update_outputs() sees no change and writes nothing */
++		static struct fanpico_config cfg;
++		static struct fanpico_state st;
++		for (int i = 0; i < FAN_COUNT; i++) {
++			struct fan_output *f = &cfg.fans[i];
++			f->s_type = PWM_FIXED; f->s_id = 100; f->filter = FILTER_NONE;
++			f->map.points = 2;
++			f->map.pwm[0][0] = 0; f->map.pwm[0][1] = 0;
++			f->map.pwm[1][0] = 100; f->map.pwm[1][1] = 100;
++			f->pwm_coefficient = 1.0; f->min_pwm = 0; f->max_pwm = 100;
++		}
++		int ok = 1;
++		for (int i = 0; i < FAN_COUNT; i++)
++			ok &= calculate_pwm_duty(&st, &cfg, i) == FAN_BOOT_DUTY;
++		check("the K80 default configuration (fixed 100%) asks for exactly FAN_BOOT_DUTY", ok);
++	}
++#else
++	if (k80) { printf("FAIL  built for a stock profile, run as k80\n"); return 1; }
++	advance(500000000, "setup() before the PWM set-up");
++	setup_pwm_outputs();
++	setup_pwm_inputs();
++	if (first_dip[0])
++		printf("      first dip: %s\n", first_dip);
++	check("stock profile (unchanged): setup_pwm_outputs() drops the fan outputs to 0% (the reason for C06)",
++	      min_all() == 0.0f);
++#endif
++	printf("%s (%d failure%s)\n", failures ? "FAILED" : "pwm boot: all passed", failures,
++	       failures == 1 ? "" : "s");
++	return failures ? 1 : 0;
++}
+diff --git a/contrib/cubix/pwm_boot_test.sh b/contrib/cubix/pwm_boot_test.sh
+new file mode 100755
+index 0000000..b3a7fb5
+--- /dev/null
++++ b/contrib/cubix/pwm_boot_test.sh
+@@ -0,0 +1,38 @@
++#!/bin/sh
++# pwm_boot_test.sh - C06: the real src/pwm.c on a model of the RP2350's GPIO
++# and PWM hardware, for both K80 profiles and one stock profile, plus a
++# source check of the two C06 lines in fanpico.c that the model cannot run.
++# SPDX-License-Identifier: GPL-3.0-or-later
++set -e
++here=$(cd "$(dirname "$0")" && pwd)
++src=${CUBIX_SRC:-$here/../../src}
++CC=${CC:-cc}
++w=$(mktemp -d)
++trap 'rm -rf "$w"' EXIT
++
++run() { # board mode
++	d=$w/$1
++	mkdir -p "$d"
++	cp -R "$here/stubs_pwm/." "$d/"
++	printf '#include "boards/%s.h"\n#define FANPICO_BOARD "%s"\n' "$1" "$1" > "$d/config.h"
++	cp "$src/pwm.c" "$d/pwm.c"
++	$CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-type-limits \
++		-I"$d" -I"$src" -o "$d/sim" "$here/pwm_boot_sim.c" "$d/pwm.c" -lm
++	"$d/sim" "$2"
++}
++run 0400Z_K80 k80
++run 0804D_K80 k80
++run 0804D stock
++
++# fanpico.c: setup() calls boot_pwm_outputs(), and clear_state() starts the
++# reported fan duty at FAN_BOOT_DUTY, both only in the K80 profiles
++f=$src/fanpico.c
++fail=0
++awk '/^static void setup\(\)/,/^}/' "$f" | grep -A1 '^#if CUBIX_K80_PROFILE' | grep -q 'boot_pwm_outputs();' \
++	&& echo "ok    fanpico.c: setup() uses boot_pwm_outputs() in the K80 profiles" \
++	|| { echo "FAIL  fanpico.c: setup() does not call boot_pwm_outputs()"; fail=1; }
++awk '/^static void clear_state/,/^}/' "$f" | grep -A3 '^#if CUBIX_K80_PROFILE' > "$w/cs"
++grep -q 'fan_duty\[i\] = FAN_BOOT_DUTY;' "$w/cs" && grep -q 'fan_duty_prev\[i\] = FAN_BOOT_DUTY;' "$w/cs" \
++	&& echo "ok    fanpico.c: clear_state() starts fan_duty and fan_duty_prev at FAN_BOOT_DUTY" \
++	|| { echo "FAIL  fanpico.c: clear_state() does not start the fan duty at FAN_BOOT_DUTY"; fail=1; }
++exit $fail
+diff --git a/contrib/cubix/run_tests.sh b/contrib/cubix/run_tests.sh
+index bd6cf28..d151381 100755
+--- a/contrib/cubix/run_tests.sh
++++ b/contrib/cubix/run_tests.sh
+@@ -34,6 +34,9 @@
+ #    allow-list with the client's address kept, NAT out, no direct route
+ #    to the RP2350, recovery after restarts (needs IDF_PATH for esp-lwip,
+ #    skipped otherwise).
++# 13. pwm_boot_test:    C06: the real src/pwm.c on a model of the RP2350's
++#    GPIO and PWM hardware: in the K80 profiles no fan output drops below
++#    100% from reset to the first update_outputs().
+ set -e
+ here=$(cd "$(dirname "$0")" && pwd)
+ src=$here/../../src
+@@ -89,3 +92,5 @@ $CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign
+ "$here/wifi_module/test/run_core.sh"
+ 
+ "$here/wifi_module/test/nat/run.sh"
++
++"$here/pwm_boot_test.sh"
+diff --git a/contrib/cubix/stubs_pwm/hardware/clocks.h b/contrib/cubix/stubs_pwm/hardware/clocks.h
+new file mode 100644
+index 0000000..f005812
+--- /dev/null
++++ b/contrib/cubix/stubs_pwm/hardware/clocks.h
+@@ -0,0 +1,7 @@
++/* host stub for contrib/cubix/pwm_boot_sim.c: RP2350 at 150 MHz */
++#ifndef HARDWARE_CLOCKS_H
++#define HARDWARE_CLOCKS_H
++#include <stdint.h>
++enum clock_index { clk_sys = 5 };
++static inline uint32_t clock_get_hz(enum clock_index c) { (void)c; return 150000000; }
++#endif
+diff --git a/contrib/cubix/stubs_pwm/hardware/gpio.h b/contrib/cubix/stubs_pwm/hardware/gpio.h
+new file mode 100644
+index 0000000..f4cd63a
+--- /dev/null
++++ b/contrib/cubix/stubs_pwm/hardware/gpio.h
+@@ -0,0 +1,12 @@
++/* host stub for contrib/cubix/pwm_boot_sim.c (modelled there) */
++#ifndef HARDWARE_GPIO_H
++#define HARDWARE_GPIO_H
++#include "pico/stdlib.h"
++enum gpio_function { GPIO_FUNC_NULL = 0x1f, GPIO_FUNC_SIO = 5, GPIO_FUNC_PWM = 4 };
++#define GPIO_OUT 1
++#define GPIO_IN  0
++void gpio_init(uint gpio);
++void gpio_set_dir(uint gpio, bool out);
++void gpio_put(uint gpio, bool value);
++void gpio_set_function(uint gpio, enum gpio_function fn);
++#endif
+diff --git a/contrib/cubix/stubs_pwm/hardware/pwm.h b/contrib/cubix/stubs_pwm/hardware/pwm.h
+new file mode 100644
+index 0000000..c134170
+--- /dev/null
++++ b/contrib/cubix/stubs_pwm/hardware/pwm.h
+@@ -0,0 +1,20 @@
++/* host stub for contrib/cubix/pwm_boot_sim.c (modelled there) */
++#ifndef HARDWARE_PWM_H
++#define HARDWARE_PWM_H
++#include "pico/stdlib.h"
++typedef struct { bool phase_correct; float clkdiv; uint16_t top; int div_mode; } pwm_config;
++enum pwm_chan { PWM_CHAN_A = 0, PWM_CHAN_B = 1 };
++enum pwm_clkdiv_mode { PWM_DIV_FREE_RUNNING = 0, PWM_DIV_B_HIGH = 1 };
++pwm_config pwm_get_default_config(void);
++void pwm_config_set_clkdiv(pwm_config *c, float div);
++void pwm_config_set_clkdiv_mode(pwm_config *c, enum pwm_clkdiv_mode mode);
++void pwm_config_set_phase_correct(pwm_config *c, bool phase_correct);
++void pwm_config_set_wrap(pwm_config *c, uint16_t wrap);
++uint pwm_gpio_to_slice_num(uint gpio);
++uint pwm_gpio_to_channel(uint gpio);
++void pwm_init(uint slice_num, pwm_config *c, bool start);
++void pwm_set_gpio_level(uint gpio, uint16_t level);
++void pwm_set_enabled(uint slice_num, bool enabled);
++void pwm_set_counter(uint slice_num, uint16_t c);
++uint16_t pwm_get_counter(uint slice_num);
++#endif
+diff --git a/contrib/cubix/stubs_pwm/pico/mutex.h b/contrib/cubix/stubs_pwm/pico/mutex.h
+new file mode 100644
+index 0000000..54ca105
+--- /dev/null
++++ b/contrib/cubix/stubs_pwm/pico/mutex.h
+@@ -0,0 +1,5 @@
++/* host stub for contrib/cubix/pwm_boot_sim.c */
++#ifndef PICO_MUTEX_H
++#define PICO_MUTEX_H
++typedef struct { int unused; } mutex_t;
++#endif
+diff --git a/contrib/cubix/stubs_pwm/pico/stdlib.h b/contrib/cubix/stubs_pwm/pico/stdlib.h
+new file mode 100644
+index 0000000..d9d5109
+--- /dev/null
++++ b/contrib/cubix/stubs_pwm/pico/stdlib.h
+@@ -0,0 +1,16 @@
++/* host stub for contrib/cubix/pwm_boot_sim.c: what src/pwm.c and
++   src/fanpico.h need from the Pico SDK. The hardware is modelled in
++   pwm_boot_sim.c. */
++#ifndef PICO_STDLIB_H
++#define PICO_STDLIB_H
++#include <assert.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++typedef unsigned int uint;
++typedef uint64_t absolute_time_t;
++absolute_time_t get_absolute_time(void);
++static inline uint64_t to_us_since_boot(absolute_time_t t) { return t; }
++void busy_wait_us(uint64_t us);
++void busy_wait_ms(uint32_t ms);
++#endif
+diff --git a/src/fanpico.c b/src/fanpico.c
+index 5ad55c1..0ef7d04 100644
+--- a/src/fanpico.c
++++ b/src/fanpico.c
+@@ -284,12 +284,16 @@ static void setup()
+ 	}
+ 
+ 	/* Configure PWM pins... */
++#if CUBIX_K80_PROFILE
++	boot_pwm_outputs();   /* C06: fans stay at 100% until configured */
++#else
+ 	setup_pwm_outputs();
+ 	setup_pwm_inputs();
+ 
+ 	for (i = 0; i < FAN_COUNT; i++) {
+ 		set_pwm_duty_cycle(i, 0);
+ 	}
++#endif
+ 
+ 	/* Configure Tacho pins... */
+ 	setup_tacho_outputs();
+@@ -315,8 +319,14 @@ static void clear_state(struct fanpico_state *s)
+ 		s->mbfan_freq_prev[i] = 0.0;
+ 	}
+ 	for (i = 0; i < FAN_MAX_COUNT; i++) {
++#if CUBIX_K80_PROFILE
++		/* C06: what the outputs carry until the first update_outputs() */
++		s->fan_duty[i] = FAN_BOOT_DUTY;
++		s->fan_duty_prev[i] = FAN_BOOT_DUTY;
++#else
+ 		s->fan_duty[i] = 0.0;
+ 		s->fan_duty_prev[i] = 0.0;
++#endif
+ 		s->fan_freq[i] = 0.0;
+ 		s->fan_freq_prev[i] = 0.0;
+ 	}
+diff --git a/src/fanpico.h b/src/fanpico.h
+index 8c1b61d..da9e420 100644
+--- a/src/fanpico.h
++++ b/src/fanpico.h
+@@ -620,6 +620,11 @@ float get_pwm_duty_cycle(uint fan);
+ void get_pwm_duty_cycles(const struct fanpico_config *config);
+ double pwm_map(const struct pwm_map *map, double val);
+ double calculate_pwm_duty(struct fanpico_state *state, const struct fanpico_config *config, int i);
++#if CUBIX_K80_PROFILE
++/* C06: fan duty from power-on until the first update_outputs() */
++#define FAN_BOOT_DUTY 100.0f
++void boot_pwm_outputs();
++#endif
+ 
+ /* filters.c */
+ int str2filter(const char *s);
+diff --git a/src/pwm.c b/src/pwm.c
+index 4500a66..999a265 100644
+--- a/src/pwm.c
++++ b/src/pwm.c
+@@ -196,8 +196,15 @@ void presetup_pwm_outputs()
+ 		uint pin = fan_gpio_pwm_map[i];
+ 
+ 		gpio_init(pin);
++#if CUBIX_K80_PROFILE
++		/* C06: set the output latch high before enabling the driver;
++		   gpio_init() leaves it at 0, which would drive a short low pulse */
++		gpio_put(pin, 1);
++		gpio_set_dir(pin, GPIO_OUT);
++#else
+ 		gpio_set_dir(pin, GPIO_OUT);
+ 		gpio_put(pin, 1);
++#endif
+ 	}
+ }
+ 
+@@ -227,17 +234,49 @@ void setup_pwm_outputs()
+ 		uint pin1 = fan_gpio_pwm_map[i];
+ 		uint pin2 = fan_gpio_pwm_map[i + 1];
+ 
++#if CUBIX_K80_PROFILE
++		/* C06: the pins are still driven high (100%) by
++		   presetup_pwm_outputs(). Start the slice at 100% first, wait two
++		   PWM periods so the double-buffered compare value is surely in
++		   effect, and only then hand the pins to the PWM slice: the fan
++		   never sees 0%. */
++		slice_num = pwm_gpio_to_slice_num(pin1);
++		assert(slice_num == pwm_gpio_to_slice_num(pin2));
++		pwm_init(slice_num, &config, false);
++		pwm_set_gpio_level(pin1, pwm_out_top + 1);
++		pwm_set_gpio_level(pin2, pwm_out_top + 1);
++		pwm_set_enabled(slice_num, true);
++		busy_wait_us(2 * 1000000 / pwm_freq);
++		gpio_set_function(pin1, GPIO_FUNC_PWM);
++		gpio_set_function(pin2, GPIO_FUNC_PWM);
++#else
+ 		gpio_set_function(pin1, GPIO_FUNC_PWM);
+ 		gpio_set_function(pin2, GPIO_FUNC_PWM);
+ 		slice_num = pwm_gpio_to_slice_num(pin1);
+ 		/* two consecutive pins must belong to same PWM slice... */
+ 		assert(slice_num == pwm_gpio_to_slice_num(pin2));
+ 		pwm_init(slice_num, &config, true);
++#endif
+ 	}
+ 
+ }
+ 
+ 
++#if CUBIX_K80_PROFILE
++/* C06: PWM start-up for the K80 profiles. Replaces setup()'s
++   setup_pwm_outputs(); setup_pwm_inputs(); and the loop that wrote 0% to
++   every fan: these fans stop at 0%, so the outputs stay at FAN_BOOT_DUTY
++   (100%) until core1's first update_outputs() applies the configuration. */
++void boot_pwm_outputs()
++{
++	setup_pwm_outputs();
++	setup_pwm_inputs();
++	for (int i = 0; i < FAN_COUNT; i++)
++		set_pwm_duty_cycle(i, FAN_BOOT_DUTY);
++}
++#endif
++
++
+ /* Initialize PWM hardware for measuring input signal duty cycle on input pins.
+  */
+ void setup_pwm_inputs()
+-- 
+2.43.0
+

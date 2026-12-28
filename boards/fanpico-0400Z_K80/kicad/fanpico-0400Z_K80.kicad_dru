@@ -1,0 +1,4 @@
+(version 1)
+(rule "Cubix sense input stays isolated"
+  (condition "A.NetClass == 'Isolated' && B.NetClass != 'Isolated'")
+  (constraint clearance (min 1.2mm)))

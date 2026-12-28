@@ -154,6 +154,33 @@ void set_binary_info(struct fanpico_fw_settings *settings)
 #if SENSOR2_READ_PIN >= 0
 	bi_decl(bi_1pin_with_name(SENSOR2_READ_PIN, "Temperature Sensor2 (input)"));
 #endif
+#if FAULT_LADDER_SUPPORT
+	bi_decl(bi_1pin_with_name(FAULT_LADDER_PIN, "eFuse fault ladder (analog input)"));
+#endif
+#if NETLINK_PPP
+	bi_decl(bi_1pin_with_name(NETLINK_TX_PIN, "Wi-Fi module link UART TX"));
+	bi_decl(bi_1pin_with_name(NETLINK_RX_PIN, "Wi-Fi module link UART RX"));
+#endif
+#if CUBIX_K80_PROFILE && LCD_DISPLAY && !SPI_SHARED
+	bi_decl(bi_1pin_with_name(SCK_PIN, "LCD SCK (SPI0)"));
+	bi_decl(bi_1pin_with_name(MOSI_PIN, "LCD MOSI (SPI0)"));
+	bi_decl(bi_1pin_with_name(DC_PIN, "LCD DC"));
+	bi_decl(bi_1pin_with_name(CS_PIN, "LCD CS"));
+#endif
+#if CUBIX_K80_PROFILE && ONEWIRE_SUPPORT && !ONEWIRE_SHARED
+#if ONEWIRE_BUS_COUNT > 1
+	bi_decl(bi_1pin_with_name(ONEWIRE_PIN, "1-Wire bus 1 (card 1 probes)"));
+	bi_decl(bi_1pin_with_name(ONEWIRE_PIN2, "1-Wire bus 2 (card 2 probes)"));
+#if ONEWIRE_BUS_COUNT > 2
+	bi_decl(bi_1pin_with_name(ONEWIRE_PIN3, "1-Wire bus 3 (card 3 probes)"));
+#endif
+#if ONEWIRE_BUS_COUNT > 3
+	bi_decl(bi_1pin_with_name(ONEWIRE_PIN4, "1-Wire bus 4 (card 4 probes)"));
+#endif
+#else
+	bi_decl(bi_1pin_with_name(ONEWIRE_PIN, "1-Wire bus (DS18B20 probes)"));
+#endif
+#endif
 }
 
 

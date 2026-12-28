@@ -25,7 +25,7 @@
 #include <assert.h>
 #include "pico/stdlib.h"
 #include "cJSON.h"
-#ifdef LIB_PICO_CYW43_ARCH
+#if defined(LIB_PICO_CYW43_ARCH) || NETLINK_PPP
 #include "pico/cyw43_arch.h"
 #include "lwip/dns.h"
 #include "lwip/apps/mqtt.h"
@@ -36,6 +36,10 @@
 #include "util_rp2.h"
 #include "fanpico.h"
 #include "command_util.h"
+#if NETLINK_PPP
+#include "lwip/apps/mqtt_priv.h"   /* client->conn, to set the TLS hostname */
+#include "mbedtls/ssl.h"
+#endif
 
 #ifdef WIFI_SUPPORT
 
@@ -194,6 +198,15 @@ static void incoming_fanpico_cmd(const u8_t *data, u16_t len)
 	cmd[l] = 0;
 
 
+#if NETLINK_PPP
+	/* CUBIX K80 (C19): nothing received over MQTT is acted on, whatever
+	 * the configuration says. That includes WRITE:VSENSOR, which would let
+	 * a broker feed a fake temperature into fan control. */
+	log_msg(LOG_NOTICE, "MQTT commands disabled in this build: '%s'",
+		mask_password_command(cmd, masked_cmd, sizeof(masked_cmd)));
+	return;
+#endif
+
 	/* Check if should be command allowed */
 	if (!cfg->mqtt_allow_scpi) {
 		if (strncasecmp(cmd, "WRITE:", 6)) {
@@ -246,12 +259,14 @@ static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t f
 	}
 }
 
+#if !NETLINK_PPP
 static void mqtt_sub_request_cb(void *arg, err_t result)
 {
 	if (result != ERR_OK) {
 		log_msg(LOG_WARNING, "MQTT failed to subscribe command topic: %d", result);
 	}
 }
+#endif
 
 static void mqtt_ha_sub_request_cb(void *arg, err_t result)
 {
@@ -268,6 +283,7 @@ static void mqtt_connection_cb(mqtt_client_t *client, void *arg, mqtt_connection
 		log_msg(LOG_INFO, "MQTT connected to %s:%u", ipaddr_ntoa(&mqtt_server_ip),
 			mqtt_server_port);
 		mqtt_set_inpub_callback(client, mqtt_incoming_publish_cb, mqtt_incoming_data_cb, arg);
+#if !NETLINK_PPP  /* netlink build (C19): commands are refused, so do not subscribe */
 		if (strlen(cfg->mqtt_cmd_topic) > 0) {
 			/* Subscribe to command topic */
 			log_msg(LOG_INFO, "MQTT subscribe to command topic: %s", cfg->mqtt_cmd_topic);
@@ -277,6 +293,7 @@ static void mqtt_connection_cb(mqtt_client_t *client, void *arg, mqtt_connection
 				log_msg(LOG_WARNING, "MQTT subscribe failed: %d", err);
 			}
 		}
+#endif
 		if (strlen(cfg->mqtt_ha_discovery_prefix) > 0) {
 			/* Subscribe to Home Assistant Birth topic */
 			snprintf(mqtt_ha_birth_topic, sizeof(mqtt_ha_birth_topic), "%s/status",
@@ -367,7 +384,35 @@ static void mqtt_connect(mqtt_client_t *client)
 	ci.will_msg = NULL;
 	ci.will_retain = 0;
 	ci.will_qos = 0;
-#if TLS_SUPPORT
+#if NETLINK_PPP
+	/* CUBIX K80 (C22): TLS is required, and the broker's certificate must
+	 * chain to the CA loaded with SYS:MQTT:CA and match the broker's name.
+	 * (lwipopts_netlink.h makes certificate checking mandatory for TLS
+	 * clients.) If anything is missing, do not connect: never fall back to
+	 * plain TCP, which would send the broker password in the clear. */
+	if (!tlsconfig) {
+		char *ca = NULL;
+		uint32_t ca_len = 0;
+
+		if (flash_read_file(&ca, &ca_len, MQTT_CA_FILE)) {
+			log_msg(LOG_ERR, "MQTT not connecting: no broker CA certificate"
+				" (load it with SYS:MQTT:CA)");
+			mqtt_reconnect = 0;
+			return;
+		}
+		cyw43_arch_lwip_begin();
+		tlsconfig = altcp_tls_create_config_client((const u8_t *)ca, ca_len);
+		cyw43_arch_lwip_end();
+		free(ca);
+		if (!tlsconfig) {
+			log_msg(LOG_ERR, "MQTT not connecting: broker CA certificate"
+				" could not be loaded");
+			return;
+		}
+	}
+	ci.tls_config = tlsconfig;
+	port = MQTT_TLS_PORT;
+#elif TLS_SUPPORT
 	if (cfg->mqtt_tls) {
 		if (!tlsconfig) {
 			cyw43_arch_lwip_begin();
@@ -390,6 +435,19 @@ static void mqtt_connect(mqtt_client_t *client)
 	cyw43_arch_lwip_begin();
 	err = mqtt_client_connect(mqtt_client, &mqtt_server_ip, mqtt_server_port,
 				mqtt_connection_cb, 0, &ci);
+#if NETLINK_PPP
+	/* The TLS handshake starts only when the TCP connection is up, which
+	 * needs lwIP to run again; we still hold the lwIP lock, so the name the
+	 * certificate is checked against is in place before it begins. */
+	if (err == ERR_OK) {
+		mbedtls_ssl_context *ssl = altcp_tls_context(mqtt_client->conn);
+		if (!ssl || mbedtls_ssl_set_hostname(ssl, cfg->mqtt_server) != 0) {
+			log_msg(LOG_ERR, "MQTT: cannot set the TLS host name; disconnecting");
+			mqtt_disconnect(mqtt_client);
+			err = ERR_VAL;
+		}
+	}
+#endif
 	cyw43_arch_lwip_end();
 	if (err != ERR_OK) {
 		log_msg(LOG_WARNING,"mqtt_client_connect(): failed %d", err);

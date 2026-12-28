@@ -196,8 +196,15 @@ void presetup_pwm_outputs()
 		uint pin = fan_gpio_pwm_map[i];
 
 		gpio_init(pin);
+#if CUBIX_K80_PROFILE
+		/* C06: set the output latch high before enabling the driver;
+		   gpio_init() leaves it at 0, which would drive a short low pulse */
+		gpio_put(pin, 1);
+		gpio_set_dir(pin, GPIO_OUT);
+#else
 		gpio_set_dir(pin, GPIO_OUT);
 		gpio_put(pin, 1);
+#endif
 	}
 }
 
@@ -227,15 +234,47 @@ void setup_pwm_outputs()
 		uint pin1 = fan_gpio_pwm_map[i];
 		uint pin2 = fan_gpio_pwm_map[i + 1];
 
+#if CUBIX_K80_PROFILE
+		/* C06: the pins are still driven high (100%) by
+		   presetup_pwm_outputs(). Start the slice at 100% first, wait two
+		   PWM periods so the double-buffered compare value is surely in
+		   effect, and only then hand the pins to the PWM slice: the fan
+		   never sees 0%. */
+		slice_num = pwm_gpio_to_slice_num(pin1);
+		assert(slice_num == pwm_gpio_to_slice_num(pin2));
+		pwm_init(slice_num, &config, false);
+		pwm_set_gpio_level(pin1, pwm_out_top + 1);
+		pwm_set_gpio_level(pin2, pwm_out_top + 1);
+		pwm_set_enabled(slice_num, true);
+		busy_wait_us(2 * 1000000 / pwm_freq);
+		gpio_set_function(pin1, GPIO_FUNC_PWM);
+		gpio_set_function(pin2, GPIO_FUNC_PWM);
+#else
 		gpio_set_function(pin1, GPIO_FUNC_PWM);
 		gpio_set_function(pin2, GPIO_FUNC_PWM);
 		slice_num = pwm_gpio_to_slice_num(pin1);
 		/* two consecutive pins must belong to same PWM slice... */
 		assert(slice_num == pwm_gpio_to_slice_num(pin2));
 		pwm_init(slice_num, &config, true);
+#endif
 	}
 
 }
+
+
+#if CUBIX_K80_PROFILE
+/* C06: PWM start-up for the K80 profiles. Replaces setup()'s
+   setup_pwm_outputs(); setup_pwm_inputs(); and the loop that wrote 0% to
+   every fan: these fans stop at 0%, so the outputs stay at FAN_BOOT_DUTY
+   (100%) until core1's first update_outputs() applies the configuration. */
+void boot_pwm_outputs()
+{
+	setup_pwm_outputs();
+	setup_pwm_inputs();
+	for (int i = 0; i < FAN_COUNT; i++)
+		set_pwm_duty_cycle(i, FAN_BOOT_DUTY);
+}
+#endif
 
 
 /* Initialize PWM hardware for measuring input signal duty cycle on input pins.

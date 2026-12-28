@@ -12,6 +12,21 @@ Fanpico is a smart PWM (PC) fan controller based around [Raspberry Pi Pico](http
 [![FanPico-0804D](images/fanpico-0804D-v1.3-small.jpg)](images/fanpico-0804D-v1.3-large.jpg?raw=true)
 [![FanPico-0401D](images/fanpico-0401D-small.jpg)](images/fanpico-0401D-large.jpg?raw=true)
 
+## Cubix / Tesla K80 cooling project (draft)
+
+The **0400Z_K80 Rev B** contribution adapts Fanpico to the four-card Cubix Xpander,
+with controller PCB, firmware, eight-probe support and parametric 40 mm fan ducts.
+
+[Unified build plans, firmware, KiCad/Gerbers, BOMs and enclosure sources](contrib/cubix/UNIFIED_BUILD.md).
+
+[Offline Python quote-package automation](contrib/cubix/UNIFIED_BUILD.md#quote-automation-offline-by-default).
+
+![Cubix cooling concept animation](contrib/cubix/duct/render/cubix-concept.gif)
+
+[Open the full-resolution 720p MP4](contrib/cubix/duct/render/cubix-concept.mp4) (silent, 10 seconds).
+
+Illustrative concept only; prototype safety and physical validation remain open.
+
 ## What is it for?
 * Fanpico is for customizing fan "curves" to fine tune how your motherboard controlled fans run.
 * Fine tuning fan speeds to easily balance airflow.

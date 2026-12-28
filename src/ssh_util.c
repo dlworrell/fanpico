@@ -66,6 +66,59 @@ static const ssh_pkey_alg_t pkey_algorithms[] = {
 };
 
 
+#if NETLINK_PPP
+/* CUBIX K80 (C19): create the SSH host keys on first boot, so SSH works
+ * without a console step. Only fast key types are made (no RSA). Each new
+ * key's fingerprint is logged: compare it with what the SSH client shows
+ * on the first connection. Returns the number of keys created. */
+int ssh_ensure_host_keys(void)
+{
+	static const char *first_boot_keys[] = { "ed25519", "ecdsa", NULL };
+	const size_t buf_size = 4096;
+	char fp[64];
+	int created = 0;
+
+	for (int k = 0; first_boot_keys[k]; k++) {
+		for (int i = 0; pkey_algorithms[i].name; i++) {
+			const ssh_pkey_alg_t *alg = &pkey_algorithms[i];
+			byte *buf;
+			int res;
+
+			if (strcmp(alg->name, first_boot_keys[k]))
+				continue;
+			if (flash_file_size(alg->filename) > 0)
+				break;	/* already have one */
+
+			if (!(buf = calloc(1, buf_size))) {
+				log_msg(LOG_ERR, "SSH host key: out of memory");
+				return created;
+			}
+			res = alg->create_key(buf, buf_size);
+			if (res > 0) {
+				int len = res;
+				res = flash_write_file((const char*)buf, len, alg->filename);
+				if (res) {
+					log_msg(LOG_ERR, "SSH host key: failed to save %s key (%d)",
+						alg->name, res);
+				} else {
+					created++;
+					log_msg(LOG_NOTICE, "SSH host key created: %s SHA256:%s",
+						alg->name,
+						ssh_server_get_pubkey_hash(buf, len, fp, sizeof(fp)));
+				}
+			} else {
+				log_msg(LOG_ERR, "SSH host key: failed to generate %s key (%d)",
+					alg->name, res);
+			}
+			free(buf);
+			break;
+		}
+	}
+	return created;
+}
+#endif /* NETLINK_PPP */
+
+
 void ssh_list_pkeys()
 {
 	char *buf = NULL;

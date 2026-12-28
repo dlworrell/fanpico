@@ -1,0 +1,1035 @@
+From 2a97497f866ed316dfa409f42d179fb06afad4ca Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 14:18:16 +0000
+Subject: [PATCH] CUBIX K80 C22: verify the MQTT broker; fix TLS client
+ checking and pool sizing
+
+The netlink build (0400Z_K80) could send the MQTT broker password to
+anyone answering on the broker's address. Fixed:
+
+- A broker CA is required (SYS:MQTT:CA, parse-checked); without it MQTT
+  does not start.
+- The broker's certificate must chain to that CA and match the
+  configured server name: the TLS hostname is set right after
+  mqtt_client_connect(), while lwIP is still locked, so it is in place
+  before the handshake.
+- lwIP's TLS default (MBEDTLS_SSL_VERIFY_OPTIONAL) let a failed check
+  through. ALTCP_MBEDTLS_AUTHMODE now depends on is_server: required for
+  TLS clients, none for the HTTPS server. It is expanded inside
+  altcp_tls_create_config() in both lwIP's and the SDK's patched file.
+- No silent fallback to plain TCP when TLS setup fails.
+- Connection slots: TLS uses two altcp pcbs per connection/listener and
+  the pool followed MEMP_NUM_TCP_PCB=8, leaving room for only two HTTPS
+  connections. Now 16 TCP pcbs, altcp pool sized for them (+2,720 B RAM).
+
+Test: mqtt_tls_test runs the real lwIP MQTT client and the SDK's TLS
+layer (firmware mbedTLS config) over the real PPP client against four
+test brokers. 10/10: only the trusted-CA, right-name broker connects;
+the others never receive any MQTT data or the password. Mutations:
+lwIP default checking gives the password to all three impostors (6
+failures); no hostname refuses the good broker (2 failures).
+
+Correction: the C20 certificate test had been loading mbedTLS's default
+config, not the firmware's (MBEDTLS_CONFIG_FILE named mbedtls_config.h
+directly). Both host tests now use pico_mbedtls_config.h as the
+firmware does; C20's 26 checks still pass. The C20 note says so.
+
+run_tests.sh exits 0 (124 ok). Builds: 0400Z_K80 clean; stock Pico 2 W
+and Pico 2 identical in code to upstream main (552 and 148 objects).
+
+Not run on hardware or against a real broker.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J5U3mq5doTkYEitckSgG6K
+---
+ contrib/cubix/README.md                       |   5 +
+ contrib/cubix/docs/C20-HTTPS-Certificate.md   |   4 +-
+ .../docs/C22-MQTT-Broker-Verification.md      | 159 +++++++++
+ contrib/cubix/mqtt_tls_test/fanpico-compile.h |   2 +
+ contrib/cubix/mqtt_tls_test/lwipopts.h        |   9 +
+ contrib/cubix/mqtt_tls_test/mqtt_tls_test.c   | 322 ++++++++++++++++++
+ contrib/cubix/mqtt_tls_test/run.sh            |  51 +++
+ contrib/cubix/policy_check.sh                 |   2 +-
+ contrib/cubix/run_tests.sh                    |   5 +
+ contrib/cubix/tls_test/run.sh                 |  10 +-
+ contrib/cubix/tls_test/tls_cert_test.c        |   3 +
+ src/command.c                                 |  55 +++
+ src/fanpico.h                                 |   3 +
+ src/lwipopts_netlink.h                        |  19 ++
+ src/mqtt.c                                    |  47 ++-
+ src/network_netlink.c                         |  13 +-
+ src/tls_cert.c                                |  26 ++
+ 17 files changed, 725 insertions(+), 10 deletions(-)
+ create mode 100644 contrib/cubix/docs/C22-MQTT-Broker-Verification.md
+ create mode 100644 contrib/cubix/mqtt_tls_test/fanpico-compile.h
+ create mode 100644 contrib/cubix/mqtt_tls_test/lwipopts.h
+ create mode 100644 contrib/cubix/mqtt_tls_test/mqtt_tls_test.c
+ create mode 100755 contrib/cubix/mqtt_tls_test/run.sh
+
+diff --git a/contrib/cubix/README.md b/contrib/cubix/README.md
+index a1c58d5..19ff7b1 100644
+--- a/contrib/cubix/README.md
++++ b/contrib/cubix/README.md
+@@ -26,6 +26,7 @@ is still required.
+ | C18 | PPP link to an external Wi-Fi module on UART0 (GP28/GP29), `SYS:NETLINK?`; heartbeat reservation moves to GP26 | `src/netlink*`, `netlink_test/`, `docs/` |
+ | C19 | HTTPS, SSH and MQTT over the link: HTTPS only, SSH keys only with host keys made on first boot, Telnet removed, MQTT publish-only over TLS | `src/network_netlink.c`, `src/sshd.c`, `sshd_sim.c`, `policy_check.sh`, `docs/` |
+ | C20 | HTTPS certificate: self-signed on first boot; `SYS:TLS:CSR?` for a provider's certificate; `SYS:TLS:STATUS?` | `src/tls_cert.c`, `tls_test/`, `docs/` |
++| C22 | MQTT broker verification: CA required (`SYS:MQTT:CA`), name checked, no plain-TCP fallback; TLS client checking made mandatory; connection slots sized for TLS | `src/mqtt.c`, `mqtt_tls_test/`, `docs/` |
+ 
+ ## Tests
+ 
+@@ -49,5 +50,9 @@ image for code that must not be in it (plain HTTP, Telnet, SNMP).
+ `src/tls_cert.c` on the real mbedTLS and checks the certificates and CSRs
+ with OpenSSL. It needs `PICO_SDK_PATH` and `openssl`.
+ 
++`contrib/cubix/mqtt_tls_test/run.sh` (run by `run_tests.sh`) connects the
++real lwIP MQTT client over the real PPP link to four test brokers: only the
++one with the trusted CA and the right name may connect.
++
+ `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
+ from datasheet values; it exits non-zero if a check fails.
+diff --git a/contrib/cubix/docs/C20-HTTPS-Certificate.md b/contrib/cubix/docs/C20-HTTPS-Certificate.md
+index 99f26a0..c56d025 100644
+--- a/contrib/cubix/docs/C20-HTTPS-Certificate.md
++++ b/contrib/cubix/docs/C20-HTTPS-Certificate.md
+@@ -83,7 +83,9 @@ credentials off the device.
+ ### `contrib/cubix/tls_test/` (new)
+ 
+ The real `src/tls_cert.c` runs on the real mbedTLS (the SDK's copy, built
+-with the firmware's own `mbedtls_config.h`). "Flash" is a directory, so
++with the firmware's own `mbedtls_config.h`). *Correction (C22): when this
++note was first written the test actually loaded mbedTLS's default config;
++it now uses the firmware's, and still passes.* "Flash" is a directory, so
+ OpenSSL can check every result independently.
+ 
+ | Area | Checks | Result |
+diff --git a/contrib/cubix/docs/C22-MQTT-Broker-Verification.md b/contrib/cubix/docs/C22-MQTT-Broker-Verification.md
+new file mode 100644
+index 0000000..9fc65c4
+--- /dev/null
++++ b/contrib/cubix/docs/C22-MQTT-Broker-Verification.md
+@@ -0,0 +1,159 @@
++# C22: MQTT broker verification, and TLS fixes found on the way
++
++CUBIX four-K80 cooling controller, iteration C22. Draft, 2026-12-11.
++**Not flashed or built into hardware.** SAFE-01 (the independent power
++cutoff) is still required and is not affected by anything here.
++
++(C21, the Wi-Fi module firmware, comes after this step.)
++
++## What was broken
++
++1. **The broker was never checked.** Fanpico opened its TLS connection to
++   the MQTT broker with no CA, so any machine answering on the broker's
++   address got the connection and the broker password.
++2. **Loading a CA would not have fixed it.** lwIP's TLS layer defaults to
++   `MBEDTLS_SSL_VERIFY_OPTIONAL`: a failed certificate check is noted and
++   the connection goes ahead anyway. The test below shows that with this
++   default, all three impostor brokers receive the password (mutation M1).
++3. **The broker's name was never checked.** Fanpico connects to an
++   address and never gave TLS the broker's hostname, so a certificate for
++   any name from the same CA would pass. mbedTLS 3.6 refuses to verify at
++   all without a hostname, so a CA-only fix would also have stopped every
++   connection (mutation M2).
++4. **Silent fallback to plain TCP.** If the TLS setup failed, Fanpico's
++   code went on without TLS, sending the password in the clear to the TLS
++   port.
++5. **Too few connection slots for HTTPS.** Each TLS connection or listener
++   uses two of lwIP's "altcp" slots, and that pool is sized from the TCP
++   connection limit, which C18 had set to 8. The HTTPS listener plus MQTT
++   left room for only two HTTPS connections, fewer than a browser opens at
++   once. The test broker found this first: its four listeners used all
++   eight slots, and every connection was reset.
++
++## What the netlink build does now
++
++- **A CA is required.** Load the broker's CA certificate with
++  `SYS:MQTT:CA`. It is checked as it is pasted, and used after a reboot.
++  Without it, MQTT does not start and the log says why.
++- **The certificate must chain to that CA and match the broker's name**
++  (the configured `SYS:MQTT:SERVER` name). Otherwise the connection is
++  dropped before anything is sent.
++- **TLS only, never a plain-TCP fallback.** If TLS can't be set up, there
++  is no connection.
++- **Required checking for TLS clients only.** lwIP uses one setting for
++  servers and clients. It is now set per side: TLS clients must verify the
++  server; the HTTPS server asks browsers for no certificate (before, it
++  asked optionally).
++- **More connection slots:** 16 TCP connections and enough altcp slots for
++  all of them plus the listeners. This adds 2,720 bytes of RAM.
++
++Because the check is against the CA, **the broker can renew its own
++certificate as often as it likes** (every 15 minutes in a short-lived
++setup) with nothing sent to the controller. Only a change of CA needs
++`SYS:MQTT:CA`.
++
++### Commands (netlink build)
++
++| Command | What it does |
++|---|---|
++| `SYS:MQTT:CA` | Paste the broker's CA certificate (PEM). It must parse as a certificate. |
++| `SYS:MQTT:CA?` | Shows the CA's subject, validity and the PEM. |
++| `SYS:MQTT:CA DELETE` | Removes it (MQTT stops after the next reboot). |
++
++## Firmware changes
++
++| File | Change |
++|---|---|
++| `src/mqtt.c` | Netlink build: client TLS from the stored CA, refuse without it; set the TLS hostname right after connecting (lwIP is still locked, so it is in place before the handshake starts); no plain-TCP fallback. |
++| `src/lwipopts_netlink.h` | `ALTCP_MBEDTLS_AUTHMODE` per side (required for clients, none for the server). 16 TCP connections; altcp slots sized for TLS. |
++| `src/command.c`, `src/tls_cert.c` | `SYS:MQTT:CA`, with a parse check. |
++| `src/network_netlink.c` | MQTT starts only with TLS on and a CA loaded. |
++| `src/fanpico.h` | `MQTT_CA_FILE`, prototypes. |
++
++### About the auth-mode setting
++
++`ALTCP_MBEDTLS_AUTHMODE` is a macro that lwIP expands inside
++`altcp_tls_create_config(int is_server, ...)`, so the setting can use
++`is_server`. This is true both in lwIP's copy and in the Pico SDK's
++patched `altcp_tls_mbedtls.c`, which is the one the firmware builds. If
++that function changes, the build fails rather than silently changing
++behaviour.
++
++## Tests
++
++### `contrib/cubix/mqtt_tls_test/` (new)
++
++This is the real lwIP MQTT client and the SDK's real TLS layer (mbedTLS,
++with the firmware's own config and the netlink lwIP options), running over
++the real C18 PPP client. A stand-in module process runs a minimal TLS MQTT
++broker on four ports:
++
++| Broker | Expected | Result |
++|---|---|---|
++| broker.test, signed by the trusted CA | connects; receives the CONNECT | ok, ok |
++| broker.test, signed by another CA | refused; never receives any MQTT data or the password | ok, ok |
++| other.test, signed by the trusted CA | refused; nothing received | ok, ok |
++| broker.test, self-signed | refused; nothing received | ok, ok |
++
++Together with the PPP link and the CA setup, 10 of 10 checks pass.
++
++The connection sequence (CA-only client config, `mqtt_client_connect()`,
++then the hostname while lwIP is still locked) copies `src/mqtt.c`; the
++rest of `mqtt.c` needs too much of Fanpico to run on the host.
++
++**Mutation checks:**
++
++| Mutation | Failures |
++|---|---|
++| M1: lwIP's default (optional) checking | 6: all three impostors get the connection and the password |
++| M2: hostname not set | 2: the good broker is refused too |
++
++### Correction to C20
++
++The C20 note says its certificate test ran mbedTLS "with the firmware's
++own `mbedtls_config.h`". That was wrong when it was written. The test
++named the config file in a way that made mbedTLS load its own default
++config instead. Both host tests now use the firmware's route
++(`pico_mbedtls_config.h`, which includes `src/mbedtls_config.h`), and the
++C20 test still passes all 26 checks. (Proof that the firmware config is
++in use: the test now has to supply `mbedtls_ms_time()`, which only the
++firmware config asks for.)
++
++### Other checks
++
++- **`run_tests.sh`:** runs the MQTT test last. Exit code 0, every section
++  passed (124 "ok" lines).
++- **`policy_check.sh`:** now also requires the CA check in the image. All
++  checks pass on the 0400Z build.
++
++### Builds
++
++| Build | Result |
++|---|---|
++| `0400Z_K80` | No warnings from Fanpico code. Text 892,612 bytes; bss 119,552 (+2,720 for the connection slots). |
++| `0804D` on Pico 2 W (stock) | Text 1,185,372 bytes. All 552 shared objects identical in code to upstream main. |
++| `0804D` on Pico 2 (stock) | Text 315,868 bytes. All 148 identical. |
++| `0804D_K80` | Text 322,044 bytes, unchanged. |
++
++## Not tested, and limits
++
++- **No hardware**, and no real broker such as Mosquitto. The test broker
++  only answers CONNECT.
++- **Certificate dates are not checked on the controller.** Its clock is
++  unset until NTP runs, so mbedTLS's date checks are off. A broker with an
++  expired certificate from the right CA would be accepted. With
++  short-lived broker certificates this matters little.
++- **RAM:** each TLS session needs about 20 KB of heap (16 KB receive
++  buffer, 4 KB send). The new limits allow more concurrent sessions than
++  before; the real limit on the RP2350 has not been measured.
++
++## Next
++
++- **C23:** step-ca renewer on the controller, renew-only. Short-lived
++  HTTPS certificates held in RAM, hot reload for new handshakes, retries
++  while the old certificate is still valid. Tested by checking that a
++  fresh handshake after rotation presents the new serial and that an open
++  session survives.
++- **C21:** Wi-Fi module firmware.
++- **Still open:** C06 (fans at 0% during boot), C07 (`OK`/`FAULT` line),
++  the GP26 heartbeat, and the hardware items in the session log.
+diff --git a/contrib/cubix/mqtt_tls_test/fanpico-compile.h b/contrib/cubix/mqtt_tls_test/fanpico-compile.h
+new file mode 100644
+index 0000000..9fb74f2
+--- /dev/null
++++ b/contrib/cubix/mqtt_tls_test/fanpico-compile.h
+@@ -0,0 +1,2 @@
++/* stub for the C22 MQTT TLS test */
++#define TLS_SUPPORT 1
+diff --git a/contrib/cubix/mqtt_tls_test/lwipopts.h b/contrib/cubix/mqtt_tls_test/lwipopts.h
+new file mode 100644
+index 0000000..1cb8b6d
+--- /dev/null
++++ b/contrib/cubix/mqtt_tls_test/lwipopts.h
+@@ -0,0 +1,9 @@
++/* lwIP options for the C22 MQTT TLS test: the firmware's netlink options
++   with the services (TLS, MQTT) turned on, plus PPP server support for the
++   stand-in module. */
++#ifndef LWIPOPTS_H
++#define LWIPOPTS_H
++#define PPP_SERVER       1
++#define NETLINK_SERVICES 1
++#include "lwipopts_netlink.h"
++#endif
+diff --git a/contrib/cubix/mqtt_tls_test/mqtt_tls_test.c b/contrib/cubix/mqtt_tls_test/mqtt_tls_test.c
+new file mode 100644
+index 0000000..17d51f7
+--- /dev/null
++++ b/contrib/cubix/mqtt_tls_test/mqtt_tls_test.c
+@@ -0,0 +1,322 @@
++/* mqtt_tls_test.c - host test of MQTT broker verification (CUBIX K80, C22)
++
++   SPDX-License-Identifier: GPL-3.0-or-later
++
++   Controller side (parent): real netlink_ppp.c, real lwIP MQTT client and
++   altcp_tls (mbedTLS) with the netlink build's lwIP and mbedTLS options,
++   including ALTCP_MBEDTLS_AUTHMODE. It connects the way src/mqtt.c does on
++   the netlink build: CA-only client config, mqtt_client_connect(), then
++   mbedtls_ssl_set_hostname() while still holding lwIP.
++
++   Module side (forked child): lwIP PPP server plus a minimal TLS MQTT
++   broker on four ports, each with its own certificate:
++     8001  broker.test, signed by the trusted CA      -> must connect
++     8002  broker.test, signed by another CA          -> must fail
++     8003  other.test,  signed by the trusted CA      -> must fail (name)
++     8004  broker.test, self-signed                   -> must fail
++   The broker answers CONNECT with CONNACK and records, per port, whether
++   any MQTT data (and so the password) ever arrived.
++
++   Usage: mqtt_tls_test <dir with ca.pem and srvN.{key,crt}> [nohost]
++   "nohost" skips the hostname step (mutation check).
++*/
++
++#define _GNU_SOURCE
++#include <fcntl.h>
++#include <signal.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "lwip/init.h"
++#include "lwip/timeouts.h"
++#include "lwip/altcp.h"
++#include "lwip/altcp_tls.h"
++#include "lwip/apps/mqtt.h"
++#include "lwip/apps/mqtt_priv.h"
++#include "netif/ppp/pppos.h"
++#include "mbedtls/ssl.h"
++#include "mbedtls/platform_time.h"
++
++#include "netlink.h"
++#include "netlink_port.h"
++
++#define PASSWORD "s3cret-broker-password"
++
++static int wire_fd = -1, module_fd = -1;
++static const char *dir;
++static int failures = 0;
++
++u32_t sys_now(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (u32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
++}
++u32_t sys_jiffies(void) { return sys_now(); }
++void netlink_lwip_lock(void) {}
++void netlink_lwip_unlock(void) {}
++void netlink_port_init(void) {}
++int netlink_port_read(uint8_t *b, int n) { ssize_t r = read(wire_fd, b, n); return r > 0 ? (int)r : 0; }
++void netlink_port_write(const uint8_t *b, int n) { ssize_t r = write(wire_fd, b, n); (void)r; }
++uint32_t netlink_port_overruns(void) { return 0; }
++int mbedtls_hardware_poll(void *d, unsigned char *out, size_t len, size_t *olen)
++{
++	FILE *fp = fopen("/dev/urandom", "rb");
++	(void)d;
++	*olen = fp ? fread(out, 1, len, fp) : 0;
++	if (fp) fclose(fp);
++	return *olen == len ? 0 : -1;
++}
++mbedtls_ms_time_t mbedtls_ms_time(void) { return (mbedtls_ms_time_t)sys_now(); }
++
++static char *slurp(const char *name, size_t *len)
++{
++	char p[512]; FILE *fp; long n; char *b;
++	snprintf(p, sizeof(p), "%s/%s", dir, name);
++	if (!(fp = fopen(p, "rb"))) { perror(p); exit(3); }
++	fseek(fp, 0, SEEK_END); n = ftell(fp); rewind(fp);
++	b = calloc(1, n + 1);
++	if (fread(b, 1, n, fp) != (size_t)n) exit(3);
++	fclose(fp);
++	*len = n + 1;   /* PEM parsers want the terminating NUL counted */
++	return b;
++}
++
++static void check(const char *what, int ok)
++{
++	printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
++	fflush(stdout);
++	if (!ok) failures++;
++}
++
++/* ---------------- module: PPP server + minimal TLS broker ---------------- */
++static ppp_pcb *srv_ppp;
++static struct netif srv_netif;
++static int got_data[5], got_password[5];
++
++static u32_t srv_out(ppp_pcb *p, const void *d, u32_t l, void *c)
++{
++	(void)p; (void)c;
++	ssize_t r = write(module_fd, d, l); (void)r;
++	return l;
++}
++static void srv_status(ppp_pcb *p, int e, void *c) { (void)p; (void)e; (void)c; }
++
++static void save_stats(void)
++{
++	char p[512]; FILE *fp;
++	snprintf(p, sizeof(p), "%s/broker_stats", dir);
++	if ((fp = fopen(p, "w"))) {
++		for (int i = 1; i <= 4; i++)
++			fprintf(fp, "%d %d %d\n", i, got_data[i], got_password[i]);
++		fclose(fp);
++	}
++}
++
++static err_t broker_recv(void *arg, struct altcp_pcb *pcb, struct pbuf *p, err_t err)
++{
++	int port = (int)(intptr_t)arg;
++	(void)err;
++	if (!p) {
++		altcp_close(pcb);
++		return ERR_OK;
++	}
++	char buf[512];
++	u16_t n = pbuf_copy_partial(p, buf, sizeof(buf) - 1, 0);
++	buf[n] = 0;
++	got_data[port] = 1;
++	if (memmem(buf, n, PASSWORD, strlen(PASSWORD)))
++		got_password[port] = 1;
++	save_stats();
++	altcp_recved(pcb, p->tot_len);
++	if ((u8_t)buf[0] == 0x10) {      /* CONNECT -> CONNACK accepted */
++		static const u8_t connack[] = { 0x20, 0x02, 0x00, 0x00 };
++		altcp_write(pcb, connack, sizeof(connack), TCP_WRITE_FLAG_COPY);
++		altcp_output(pcb);
++	}
++	pbuf_free(p);
++	return ERR_OK;
++}
++
++static err_t broker_accept(void *arg, struct altcp_pcb *pcb, err_t err)
++{
++	if (err != ERR_OK || !pcb)
++		return ERR_VAL;
++	altcp_arg(pcb, arg);
++	altcp_recv(pcb, broker_recv);
++	return ERR_OK;
++}
++
++static void broker_listen(int idx, u16_t port)
++{
++	char kn[16], cn[16];
++	size_t kl, cl;
++	snprintf(kn, sizeof(kn), "srv%d.key", idx);
++	snprintf(cn, sizeof(cn), "srv%d.crt", idx);
++	char *k = slurp(kn, &kl), *c = slurp(cn, &cl);
++	struct altcp_tls_config *conf =
++		altcp_tls_create_config_server_privkey_cert((u8_t *)k, kl, NULL, 0, (u8_t *)c, cl);
++	if (!conf) { fprintf(stderr, "server config %d failed\n", idx); exit(4); }
++	struct altcp_pcb *l = altcp_tls_new(conf, IPADDR_TYPE_V4);
++	altcp_bind(l, IP_ANY_TYPE, port);
++	l = altcp_listen(l);
++	altcp_arg(l, (void *)(intptr_t)idx);
++	altcp_accept(l, broker_accept);
++}
++
++static int module_main(void)
++{
++	ip4_addr_t ours, his;
++	lwip_init();
++	ip4addr_aton("10.42.0.1", &ours);
++	ip4addr_aton("10.42.0.2", &his);
++	srv_ppp = pppos_create(&srv_netif, srv_out, srv_status, NULL);
++	ppp_set_ipcp_ouraddr(srv_ppp, &ours);
++	ppp_set_ipcp_hisaddr(srv_ppp, &his);
++	ppp_listen(srv_ppp);
++	for (int i = 1; i <= 4; i++)
++		broker_listen(i, 8000 + i);
++	save_stats();
++	u32_t until = sys_now() + 120000;
++	uint8_t b[512];
++	while ((int32_t)(sys_now() - until) < 0) {
++		ssize_t n = read(module_fd, b, sizeof(b));
++		if (n > 0) pppos_input(srv_ppp, b, (int)n);
++		sys_check_timeouts();
++		usleep(500);
++	}
++	return 0;
++}
++
++/* ---------------- controller: real lwIP MQTT client ---------------- */
++static int conn_result;   /* -1 pending, else mqtt_connection_status_t */
++
++static void conn_cb(mqtt_client_t *c, void *arg, mqtt_connection_status_t st)
++{
++	(void)c; (void)arg;
++	if (conn_result == -1)
++		conn_result = st;
++}
++
++static void poll_ms(int ms)
++{
++	u32_t until = sys_now() + ms;
++	while ((int32_t)(sys_now() - until) < 0) {
++		netlink_poll();
++		usleep(500);
++	}
++}
++
++/* Connect the way src/mqtt.c does on the netlink build. Returns the MQTT
++ * connection status, or -1 if no result within the time limit. */
++static int try_broker(struct altcp_tls_config *tls, u16_t port, const char *host, int set_host)
++{
++	mqtt_client_t *client = mqtt_client_new();
++	struct mqtt_connect_client_info_t ci;
++	ip_addr_t broker;
++
++	memset(&ci, 0, sizeof(ci));
++	ci.client_id = "cubix-test";
++	ci.client_user = "cubix";
++	ci.client_pass = PASSWORD;
++	ci.keep_alive = 60;
++	ci.tls_config = tls;
++	ipaddr_aton("10.42.0.1", &broker);
++	conn_result = -1;
++	err_t err = mqtt_client_connect(client, &broker, port, conn_cb, NULL, &ci);
++	if (err == ERR_OK && set_host) {
++		mbedtls_ssl_context *ssl = altcp_tls_context(client->conn);
++		if (!ssl || mbedtls_ssl_set_hostname(ssl, host) != 0)
++			err = ERR_VAL;
++	}
++	if (err != ERR_OK)
++		return -2;
++	u32_t until = sys_now() + 15000;
++	uint32_t vflags = 0;
++	while (conn_result == -1 && (int32_t)(sys_now() - until) < 0) {
++		netlink_poll();
++		mbedtls_ssl_context *ssl = client->conn ? altcp_tls_context(client->conn) : NULL;
++		if (ssl)
++			vflags = mbedtls_ssl_get_verify_result(ssl);
++		usleep(500);
++	}
++	int r = conn_result;
++	(void)vflags;   /* kept for debugging: print it to see why a handshake failed */
++	mqtt_disconnect(client);
++	poll_ms(300);
++	mqtt_client_free(client);
++	return r;
++}
++
++static void broker_stats(int port, int *data, int *pw)
++{
++	char p[512]; FILE *fp; int i, d, w;
++	*data = *pw = -1;
++	snprintf(p, sizeof(p), "%s/broker_stats", dir);
++	if (!(fp = fopen(p, "r"))) return;
++	while (fscanf(fp, "%d %d %d", &i, &d, &w) == 3)
++		if (i == port) { *data = d; *pw = w; }
++	fclose(fp);
++}
++
++int main(int argc, char **argv)
++{
++	int sv[2], set_host = 1;
++	if (argc < 2) return 2;
++	dir = argv[1];
++	if (argc > 2 && !strcmp(argv[2], "nohost"))
++		set_host = 0;
++	setvbuf(stdout, NULL, _IONBF, 0);
++	signal(SIGPIPE, SIG_IGN);
++	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 2;
++	wire_fd = sv[0]; module_fd = sv[1];
++	fcntl(wire_fd, F_SETFL, O_NONBLOCK);
++	fcntl(module_fd, F_SETFL, O_NONBLOCK);
++
++	pid_t child = fork();       /* before any lwIP state exists */
++	if (child == 0) {
++		close(wire_fd);
++		_exit(module_main());
++	}
++
++	netlink_init();
++	struct netlink_status st;
++	u32_t until = sys_now() + 30000;
++	do { poll_ms(50); netlink_get_status(&st); }
++	while (st.state != NETLINK_UP && (int32_t)(sys_now() - until) < 0);
++	check("PPP link to the stand-in module is up", st.state == NETLINK_UP);
++	poll_ms(500);
++
++	size_t cal;
++	char *ca = slurp("ca.pem", &cal);
++	struct altcp_tls_config *tls = altcp_tls_create_config_client((u8_t *)ca, cal);
++	check("client TLS config from the CA", tls != NULL);
++
++	static const struct { u16_t port; int should_connect; const char *what; } cases[] = {
++		{ 8001, 1, "trusted CA, right name: connects" },
++		{ 8002, 0, "signed by another CA: refused" },
++		{ 8003, 0, "trusted CA, wrong name: refused" },
++		{ 8004, 0, "self-signed broker: refused" },
++	};
++	for (int i = 0; i < 4; i++) {
++		int r = try_broker(tls, cases[i].port, "broker.test", set_host);
++		int d, pw;
++		poll_ms(300);
++		broker_stats(i + 1, &d, &pw);
++		if (cases[i].should_connect) {
++			check(cases[i].what, r == MQTT_CONNECT_ACCEPTED);
++			check("  ...and the broker received the CONNECT (with password)", pw == 1);
++		} else {
++			check(cases[i].what, r != MQTT_CONNECT_ACCEPTED);
++			check("  ...and the broker never received any MQTT data or password", d == 0 && pw == 0);
++		}
++	}
++	kill(child, SIGTERM);
++	waitpid(child, NULL, 0);
++	printf("%s (%d failure%s)\n", failures ? "FAILED" : "mqtt tls: all passed",
++	       failures, failures == 1 ? "" : "s");
++	return failures ? 1 : 0;
++}
+diff --git a/contrib/cubix/mqtt_tls_test/run.sh b/contrib/cubix/mqtt_tls_test/run.sh
+new file mode 100755
+index 0000000..3128003
+--- /dev/null
++++ b/contrib/cubix/mqtt_tls_test/run.sh
+@@ -0,0 +1,51 @@
++#!/bin/sh
++# run.sh - C22 MQTT broker verification test (real lwIP MQTT + altcp_tls +
++# mbedTLS over the real netlink PPP client). Needs PICO_SDK_PATH and openssl.
++# SPDX-License-Identifier: GPL-3.0-or-later
++set -e
++here=$(cd "$(dirname "$0")" && pwd)
++src=$here/../../../src
++SDK=${PICO_SDK_PATH:-}
++L=$SDK/lib/lwip; M=$SDK/lib/mbedtls
++if [ -z "$SDK" ] || [ ! -f "$L/src/apps/mqtt/mqtt.c" ] || [ ! -f "$M/library/ssl_tls.c" ] || ! command -v openssl >/dev/null; then
++	echo "mqtt tls test skipped: needs PICO_SDK_PATH (lwIP, mbedTLS) and openssl"
++	exit 0
++fi
++CC=${CC:-cc}
++w=$(mktemp -d)
++trap 'rm -rf "$w"' EXIT
++cache=${MQTT_TEST_CACHE:-$w}
++mkdir -p "$cache"
++# Same mbedTLS config route as the firmware (see tls_test/run.sh)
++defs="-DNETLINK_HOST_TEST -DNETLINK_LCP_ECHO_S=1 -DNETLINK_PPP=1 -DMBEDTLS_CONFIG_FILE=\"pico_mbedtls_config.h\" ${MQTT_TEST_CFLAGS:-}"
++inc="-I$here -I$here/../netlink_test -I$src -I$SDK/src/rp2_common/pico_mbedtls/include -I$L/src/include -I$M/include"
++objs=""
++for f in "$L"/src/core/*.c "$L"/src/core/ipv4/*.c "$L"/src/netif/ppp/*.c "$L"/src/netif/ppp/polarssl/*.c \
++         "$L"/src/apps/altcp_tls/altcp_tls_mbedtls_mem.c \
++         "$SDK"/src/rp2_common/pico_lwip/altcp_tls_mbedtls.c \
++         "$L"/src/apps/mqtt/mqtt.c "$L"/src/api/err.c "$M"/library/*.c; do
++	o=$cache/$(echo "$f" | tr '/' '_').o
++	# the SDK's patched altcp_tls_mbedtls.c (built by the firmware) needs
++	# lwIP's altcp_tls directory for its private headers
++	[ -f "$o" ] || $CC -O1 -w $defs $inc -I"$M/library" -I"$L/src/apps/altcp_tls" -c "$f" -o "$o"
++	objs="$objs $o"
++done
++$CC -O1 -Wall -Wextra -Werror $defs $inc -c "$src/netlink_ppp.c" -o "$w/netlink_ppp.o"
++$CC -O1 -Wall -Wextra -Werror $defs $inc -c "$here/mqtt_tls_test.c" -o "$w/test.o"
++$CC -o "$w/t" "$w/test.o" "$w/netlink_ppp.o" $objs
++
++# certificates: trusted CA, another CA, servers
++c=$w/certs; mkdir "$c"
++mk_ca() { openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$c/$1.key" -out "$c/$1.pem" -subj "/CN=$2" -days 30 2>/dev/null; }
++mk_srv() { # idx name ca
++	openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$c/srv$1.key" -out "$c/srv$1.csr" -subj "/CN=$2" 2>/dev/null
++	printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$2" > "$c/ext$1"
++	openssl x509 -req -in "$c/srv$1.csr" -CA "$c/$3.pem" -CAkey "$c/$3.key" -CAcreateserial -days 30 -extfile "$c/ext$1" -out "$c/srv$1.crt" 2>/dev/null
++}
++mk_ca ca "Trusted Broker CA"
++mk_ca other "Some Other CA"
++mk_srv 1 broker.test ca
++mk_srv 2 broker.test other
++mk_srv 3 other.test ca
++openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$c/srv4.key" -out "$c/srv4.crt" -subj "/CN=broker.test" -addext "subjectAltName=DNS:broker.test" -days 30 2>/dev/null
++timeout 180 "$w/t" "$c" ${MQTT_TEST_MODE:-}
+diff --git a/contrib/cubix/policy_check.sh b/contrib/cubix/policy_check.sh
+index a0a2f81..716996c 100755
+--- a/contrib/cubix/policy_check.sh
++++ b/contrib/cubix/policy_check.sh
+@@ -22,7 +22,7 @@ for s in httpd_init telnet_server_init telnet_server_start telnetserver_init \
+ 		echo "ok    $s absent"
+ 	fi
+ done
+-for s in httpd_inits ssh_ensure_host_keys tls_ensure_server_cert tls_check_pair \
++for s in httpd_inits ssh_ensure_host_keys tls_ensure_server_cert tls_check_pair tls_check_ca_pem \
+          netlink_lwip_lock netlink_init; do
+ 	if grep -qx "$s" "$syms"; then
+ 		echo "ok    $s present"
+diff --git a/contrib/cubix/run_tests.sh b/contrib/cubix/run_tests.sh
+index f3bdf8e..9fab7ee 100755
+--- a/contrib/cubix/run_tests.sh
++++ b/contrib/cubix/run_tests.sh
+@@ -18,6 +18,9 @@
+ # 8. tls_test:          the real src/tls_cert.c on the real mbedTLS: first-boot
+ #    self-signed certificate, CSR, provider certificate, checked with
+ #    OpenSSL (needs PICO_SDK_PATH and openssl, skipped otherwise).
++# 9. mqtt_tls_test:     the real lwIP MQTT client and TLS layer over the real
++#    PPP client, against four test brokers: only the one with the trusted CA
++#    and the right name gets the connection (and the password).
+ set -e
+ here=$(cd "$(dirname "$0")" && pwd)
+ src=$here/../../src
+@@ -65,3 +68,5 @@ $CC -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -Wno-sign
+ "$here/netlink_test/build.sh"
+ 
+ "$here/tls_test/run.sh"
++
++"$here/mqtt_tls_test/run.sh"
+diff --git a/contrib/cubix/tls_test/run.sh b/contrib/cubix/tls_test/run.sh
+index 5c4bafd..e324ba0 100755
+--- a/contrib/cubix/tls_test/run.sh
++++ b/contrib/cubix/tls_test/run.sh
+@@ -18,8 +18,12 @@ trap 'rm -rf "$w"' EXIT
+ # TLS_CERT_SRC=<file> tests another copy of tls_cert.c (mutation checks)
+ cache=${TLS_TEST_CACHE:-$w}
+ mkdir -p "$cache"
+-defs="-DNETLINK_PPP=1 -DMBEDTLS_CONFIG_FILE=\"mbedtls_config.h\""
+-inc="-I$here/stubs -I$src -I$MBED/include -I$MBED/library"
++# Same config route as the firmware: pico_mbedtls_config.h includes
++# src/mbedtls_config.h. (Naming mbedtls_config.h directly would pick up
++# mbedTLS's own default config from its include directory instead.)
++PMB=$PICO_SDK_PATH/src/rp2_common/pico_mbedtls/include
++defs="-DNETLINK_PPP=1 -DMBEDTLS_CONFIG_FILE=\"pico_mbedtls_config.h\""
++inc="-I$here/stubs -I$src -I$PMB -I$MBED/include -I$MBED/library"
+ objs=""
+ for f in "$MBED"/library/*.c; do
+ 	o=$cache/$(basename "$f" .c).o
+@@ -29,7 +33,7 @@ done
+ # compile a copy beside the stubs, so its "fanpico.h" is the stub
+ cp "${TLS_CERT_SRC:-$src/tls_cert.c}" "$w/tls_cert.c"
+ cp "$here/stubs/fanpico.h" "$here/stubs/util_rp2.h" "$w/"
+-$CC -O1 -Wall -Wextra -Werror $defs -I"$w" -I"$src" -I"$MBED/include" -I"$MBED/library" \
++$CC -O1 -Wall -Wextra -Werror $defs -I"$w" -I"$src" -I"$PMB" -I"$MBED/include" -I"$MBED/library" \
+ 	-c "$w/tls_cert.c" -o "$w/tls_cert.o"
+ $CC -O1 -Wall -Wextra -Werror $defs $inc -c "$here/tls_cert_test.c" -o "$w/test.o"
+ $CC -o "$w/t" "$w/test.o" "$w/tls_cert.o" $objs
+diff --git a/contrib/cubix/tls_test/tls_cert_test.c b/contrib/cubix/tls_test/tls_cert_test.c
+index bdf3b3a..aec9dae 100644
+--- a/contrib/cubix/tls_test/tls_cert_test.c
++++ b/contrib/cubix/tls_test/tls_cert_test.c
+@@ -21,6 +21,7 @@
+ #include <sys/stat.h>
+ #include "fanpico.h"
+ #include "mbedtls/x509_crt.h"
++#include "mbedtls/platform_time.h"
+ 
+ static struct fanpico_config config = { "cubix-k80" };
+ const struct fanpico_config *cfg = &config;
+@@ -77,6 +78,8 @@ int mbedtls_hardware_poll(void *data, unsigned char *out, size_t len, size_t *ol
+ 	if (fp) fclose(fp);
+ 	return *olen == len ? 0 : -1;
+ }
++/* MBEDTLS_PLATFORM_MS_TIME_ALT (firmware config): the SDK supplies this */
++mbedtls_ms_time_t mbedtls_ms_time(void) { return 0; }
+ 
+ int main(int argc, char **argv)
+ {
+diff --git a/src/command.c b/src/command.c
+index f57123a..c9dccd4 100644
+--- a/src/command.c
++++ b/src/command.c
+@@ -2178,6 +2178,58 @@ static int cmd_tls_csr(const char *cmd, const char *args, int query, struct prev
+ 	return (tls_print_csr() ? 2 : 0);
+ }
+ 
++/* SYStem:MQTT:CA  ->  paste the MQTT broker's CA certificate (PEM);
++ * SYStem:MQTT:CA?  shows it; SYStem:MQTT:CA DELETE removes it.
++ * The netlink build connects to the broker only if its certificate chains
++ * to this CA and matches the broker's name (CUBIX K80, C22). */
++static int cmd_mqtt_ca(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
++{
++	uint32_t buf_len = 8192, file_size;
++	char *buf;
++	int res = 0;
++
++	if (query) {
++		if (flash_read_file(&buf, &file_size, MQTT_CA_FILE) == 0 && buf) {
++			tls_check_ca_pem(buf);
++			printf("%s\n", buf);
++			free(buf);
++			return 0;
++		}
++		printf("No MQTT broker CA certificate.\n");
++		return 2;
++	}
++	if (!strncasecmp(args, "DELETE", 7)) {
++		res = flash_delete_file(MQTT_CA_FILE);
++		if (res == -2) {
++			printf("No MQTT broker CA certificate.\n");
++			return 0;
++		}
++		printf(res ? "Failed to delete: %d\n" : "MQTT broker CA certificate deleted.\n", res);
++		return res ? 2 : 0;
++	}
++	if ((buf = malloc(buf_len)) == NULL)
++		return 2;
++	buf[0] = 0;
++#if WATCHDOG_ENABLED
++	watchdog_disable();
++#endif
++	printf("Paste the MQTT broker's CA certificate in PEM format:\n");
++	if (read_pem_file(buf, buf_len, 5000, false) != 1 || tls_check_ca_pem(buf) != 0) {
++		printf("Invalid certificate, not saved.\n");
++		res = 2;
++	} else if (flash_write_file(buf, strlen(buf) + 1, MQTT_CA_FILE)) {
++		printf("Failed to save the certificate.\n");
++		res = 2;
++	} else {
++		printf("MQTT broker CA certificate saved; it is used after a reboot.\n");
++	}
++#if WATCHDOG_ENABLED
++	watchdog_enable(WATCHDOG_REBOOT_DELAY, 1);
++#endif
++	free(buf);
++	return res;
++}
++
+ /* SYStem:TLS:STATus?  ->  issuer, type, validity, fingerprint, key match */
+ static int cmd_tls_status(const char *cmd, const char *args, int query, struct prev_cmd_t *prev_cmd)
+ {
+@@ -2973,6 +3025,9 @@ const struct cmd_t mqtt_commands[] = {
+ 	{ "PASSword",  4, NULL,              cmd_mqtt_pass },
+ 	{ "SCPI",      4, NULL,              cmd_mqtt_allow_scpi },
+ #if TLS_SUPPORT
++#if NETLINK_PPP
++	{ "CA",        2, NULL,              cmd_mqtt_ca },
++#endif
+ 	{ "TLS",       3, NULL,              cmd_mqtt_tls },
+ #endif
+ 	{ "HA",        2, mqtt_ha_commands, NULL },
+diff --git a/src/fanpico.h b/src/fanpico.h
+index 8860669..6f18e32 100644
+--- a/src/fanpico.h
++++ b/src/fanpico.h
+@@ -585,11 +585,14 @@ int read_pem_file(char *buf, uint32_t size, uint32_t timeout, bool append);
+ #ifdef WIFI_SUPPORT
+ struct altcp_tls_config* tls_server_config();
+ #if NETLINK_PPP
++/* MQTT broker CA certificate, PEM (CUBIX K80, C22) */
++#define MQTT_CA_FILE "mqtt-ca.pem"
+ /* tls_cert.c (CUBIX K80, C20) */
+ int tls_ensure_server_cert(void);
+ int tls_check_pair(void);
+ int tls_print_csr(void);
+ int tls_print_status(void);
++int tls_check_ca_pem(const char *pem);
+ #endif
+ #endif
+ 
+diff --git a/src/lwipopts_netlink.h b/src/lwipopts_netlink.h
+index 7628c2b..7d56f5e 100644
+--- a/src/lwipopts_netlink.h
++++ b/src/lwipopts_netlink.h
+@@ -29,7 +29,16 @@
+ #else
+ #define MEM_SIZE                    16384
+ #endif
++#if NETLINK_SERVICES
++/* C22: TLS over TCP takes two altcp pcbs per connection and per listener,
++ * and lwIP sizes that pool from MEMP_NUM_TCP_PCB. With 8, the HTTPS
++ * listener plus MQTT left room for only two HTTPS connections, fewer than
++ * a browser opens at once. (The Pico W build uses 32 TCP pcbs.) */
++#define MEMP_NUM_TCP_PCB            16
++#define MEMP_NUM_ALTCP_PCB          (2 * MEMP_NUM_TCP_PCB + 2 * MEMP_NUM_TCP_PCB_LISTEN)
++#else
+ #define MEMP_NUM_TCP_PCB            8
++#endif
+ #define MEMP_NUM_TCP_PCB_LISTEN     4
+ #define MEMP_NUM_TCP_SEG            32
+ #define MEMP_NUM_UDP_PCB            4
+@@ -107,6 +116,16 @@ extern uint16_t fanpico_https_server_port;
+ #define LWIP_ALTCP                        1
+ #define LWIP_ALTCP_TLS                    1
+ #define LWIP_ALTCP_TLS_MBEDTLS            1
++/* C22: certificate checking. lwIP applies one auth mode to servers and
++ * clients alike, defaulting to OPTIONAL: a TLS client then connects even
++ * when the server's certificate fails to verify. This macro is expanded
++ * inside altcp_tls_create_config(int is_server, ...) (both lwIP's
++ * altcp_tls_mbedtls.c and the Pico SDK's patched copy, which the firmware
++ * builds), so is_server picks the mode: clients (MQTT) must verify the
++ * server's certificate; the HTTPS server asks browsers for no
++ * certificate. If that function changes, this fails to compile. */
++#define ALTCP_MBEDTLS_AUTHMODE \
++	(is_server ? MBEDTLS_SSL_VERIFY_NONE : MBEDTLS_SSL_VERIFY_REQUIRED)
+ 
+ #define HTTPD_ENABLE_HTTPS                1
+ #define HTTPD_FSDATA_FILE                 "fanpico_fsdata.c"
+diff --git a/src/mqtt.c b/src/mqtt.c
+index 763b6c7..3d7408c 100644
+--- a/src/mqtt.c
++++ b/src/mqtt.c
+@@ -36,6 +36,10 @@
+ #include "util_rp2.h"
+ #include "fanpico.h"
+ #include "command_util.h"
++#if NETLINK_PPP
++#include "lwip/apps/mqtt_priv.h"   /* client->conn, to set the TLS hostname */
++#include "mbedtls/ssl.h"
++#endif
+ 
+ #ifdef WIFI_SUPPORT
+ 
+@@ -380,7 +384,35 @@ static void mqtt_connect(mqtt_client_t *client)
+ 	ci.will_msg = NULL;
+ 	ci.will_retain = 0;
+ 	ci.will_qos = 0;
+-#if TLS_SUPPORT
++#if NETLINK_PPP
++	/* CUBIX K80 (C22): TLS is required, and the broker's certificate must
++	 * chain to the CA loaded with SYS:MQTT:CA and match the broker's name.
++	 * (lwipopts_netlink.h makes certificate checking mandatory for TLS
++	 * clients.) If anything is missing, do not connect: never fall back to
++	 * plain TCP, which would send the broker password in the clear. */
++	if (!tlsconfig) {
++		char *ca = NULL;
++		uint32_t ca_len = 0;
++
++		if (flash_read_file(&ca, &ca_len, MQTT_CA_FILE)) {
++			log_msg(LOG_ERR, "MQTT not connecting: no broker CA certificate"
++				" (load it with SYS:MQTT:CA)");
++			mqtt_reconnect = 0;
++			return;
++		}
++		cyw43_arch_lwip_begin();
++		tlsconfig = altcp_tls_create_config_client((const u8_t *)ca, ca_len);
++		cyw43_arch_lwip_end();
++		free(ca);
++		if (!tlsconfig) {
++			log_msg(LOG_ERR, "MQTT not connecting: broker CA certificate"
++				" could not be loaded");
++			return;
++		}
++	}
++	ci.tls_config = tlsconfig;
++	port = MQTT_TLS_PORT;
++#elif TLS_SUPPORT
+ 	if (cfg->mqtt_tls) {
+ 		if (!tlsconfig) {
+ 			cyw43_arch_lwip_begin();
+@@ -403,6 +435,19 @@ static void mqtt_connect(mqtt_client_t *client)
+ 	cyw43_arch_lwip_begin();
+ 	err = mqtt_client_connect(mqtt_client, &mqtt_server_ip, mqtt_server_port,
+ 				mqtt_connection_cb, 0, &ci);
++#if NETLINK_PPP
++	/* The TLS handshake starts only when the TCP connection is up, which
++	 * needs lwIP to run again; we still hold the lwIP lock, so the name the
++	 * certificate is checked against is in place before it begins. */
++	if (err == ERR_OK) {
++		mbedtls_ssl_context *ssl = altcp_tls_context(mqtt_client->conn);
++		if (!ssl || mbedtls_ssl_set_hostname(ssl, cfg->mqtt_server) != 0) {
++			log_msg(LOG_ERR, "MQTT: cannot set the TLS host name; disconnecting");
++			mqtt_disconnect(mqtt_client);
++			err = ERR_VAL;
++		}
++	}
++#endif
+ 	cyw43_arch_lwip_end();
+ 	if (err != ERR_OK) {
+ 		log_msg(LOG_WARNING,"mqtt_client_connect(): failed %d", err);
+diff --git a/src/network_netlink.c b/src/network_netlink.c
+index fa6fce9..d27902f 100644
+--- a/src/network_netlink.c
++++ b/src/network_netlink.c
+@@ -15,7 +15,9 @@
+      first boot. Changes to settings are made over SSH (or USB).
+    - Telnet is removed entirely: no server, no SYS:TELNET commands. SNMP
+      is not built.
+-   - MQTT: publish only, over TLS only; nothing received is acted on.
++   - MQTT: publish only, over TLS only, and only to a broker whose
++     certificate chains to the CA loaded with SYS:MQTT:CA and matches its
++     name; nothing received is acted on.
+    Who may reach HTTPS and SSH is limited by the Wi-Fi module's port
+    forwards (C20). SSH also honours its own allow-list (SYS:SSH:ACLS).
+ */
+@@ -200,11 +202,14 @@ void network_poll()
+ 		log_msg(LOG_INFO, "Network initialization complete.%s",
+ 			(rebooted_by_watchdog ? " [Rebooted by watchdog]" : ""));
+ 		if (strlen(cfg->mqtt_server) > 0) {
+-			if (cfg->mqtt_tls)
+-				fanpico_setup_mqtt_client();
+-			else
++			if (!cfg->mqtt_tls)
+ 				log_msg(LOG_ERR, "MQTT not started: TLS is required in this"
+ 					" build (SYS:MQTT:TLS 1)");
++			else if (flash_file_size(MQTT_CA_FILE) <= 0)
++				log_msg(LOG_ERR, "MQTT not started: the broker's CA certificate"
++					" is required in this build (SYS:MQTT:CA)");
++			else
++				fanpico_setup_mqtt_client();
+ 		}
+ 	}
+ 	if (time_passed(&uptime_t, 3600 * 1000)) {
+diff --git a/src/tls_cert.c b/src/tls_cert.c
+index cc0a2c8..39774aa 100644
+--- a/src/tls_cert.c
++++ b/src/tls_cert.c
+@@ -308,6 +308,32 @@ int tls_print_csr(void)
+ 	return res;
+ }
+ 
++/* C22: check a pasted MQTT broker CA certificate and show what it is.
++ * Returns 0 if it parses as an X.509 certificate. */
++int tls_check_ca_pem(const char *pem)
++{
++	mbedtls_x509_crt crt;
++	char buf[160];
++	int res;
++
++	mbedtls_x509_crt_init(&crt);
++	res = mbedtls_x509_crt_parse(&crt, (const unsigned char *)pem, strlen(pem) + 1);
++	if (res == 0) {
++		mbedtls_x509_dn_gets(buf, sizeof(buf), &crt.subject);
++		printf("CA subject:  %s\n", buf);
++		printf("Valid:       %04d-%02d-%02d to %04d-%02d-%02d\n",
++		       crt.valid_from.year, crt.valid_from.mon, crt.valid_from.day,
++		       crt.valid_to.year, crt.valid_to.mon, crt.valid_to.day);
++		if (!crt.MBEDTLS_PRIVATE(ca_istrue))
++			printf("Note: not marked as a CA certificate; it can only be used if"
++			       " the broker presents exactly this certificate's issuer chain.\n");
++	} else {
++		printf("Not a valid certificate (-0x%04x).\n", -res);
++	}
++	mbedtls_x509_crt_free(&crt);
++	return res;
++}
++
+ int tls_print_status(void)
+ {
+ 	mbedtls_x509_crt crt;
+-- 
+2.43.0
+

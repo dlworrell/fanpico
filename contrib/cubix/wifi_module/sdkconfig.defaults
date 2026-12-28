@@ -1,0 +1,16 @@
+# CUBIX K80 Wi-Fi module (C21)
+CONFIG_IDF_TARGET="esp32c3"
+# console on the ESP32-C3's built-in USB; UART1 carries the PPP link
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# PPP server towards the RP2350
+CONFIG_LWIP_PPP_SUPPORT=y
+CONFIG_LWIP_PPP_SERVER_SUPPORT=y
+CONFIG_LWIP_PPP_ENABLE_IPV6=n
+# NAT for the RP2350's outbound traffic, and port forwards in
+CONFIG_LWIP_IP_FORWARD=y
+CONFIG_LWIP_IPV4_NAPT=y
+CONFIG_LWIP_IPV4_NAPT_PORTMAP=y
+# notice when the RP2350 goes away (powered off), then listen for it again
+CONFIG_LWIP_ENABLE_LCP_ECHO=y
+CONFIG_LWIP_LCP_ECHOINTERVAL=5
+CONFIG_LWIP_LCP_MAXECHOFAILS=3
