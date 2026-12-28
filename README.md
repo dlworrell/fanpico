@@ -19,6 +19,8 @@ with controller PCB, firmware, eight-probe support and parametric 40 mm fan duct
 
 [Unified build plans, firmware, KiCad/Gerbers, BOMs and enclosure sources](contrib/cubix/UNIFIED_BUILD.md).
 
+[Offline Python quote-package automation](contrib/cubix/UNIFIED_BUILD.md#quote-automation-offline-by-default).
+
 ![Cubix cooling concept animation](contrib/cubix/duct/render/cubix-concept.gif)
 
 [Open the full-resolution 720p MP4](contrib/cubix/duct/render/cubix-concept.mp4) (silent, 10 seconds).

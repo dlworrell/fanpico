@@ -19,7 +19,39 @@ safety system.
 - [Master BOM, Dec 27](bom/FANPICO-0400Z_K80-Master-BOM-2026-12-27.csv) and [high-reliability alternative BOM](bom/FANPICO-0400Z_K80-HiRel-MilSpec-BOM.csv); estimates/options only, not a supplier quote or military qualification. The alternatives are not blanket-approved substitutions. Reconcile the pilot quantities against the Rev B assembler instructions.
 - [Board generator](../../boards/fanpico-0400Z_K80/tools/), [case generator](../../boards/fanpico-0400Z_K80/tools/gen_case_unified.py), [duct source and existing STEP/STL files](duct/README.md), and [standalone duct exporter](duct/source/duct_standalone.py).
 - [Firmware sources](../../src/) (including the 0400Z_K80 profile and the GP26 heartbeat prototype), [host tests and iteration notes](README.md), [ESP32-C3 bridge](wifi_module/), [patch archive](patches/).
-- [Parked RFQ helper](tools/automate_us_quotes.py.txt): original draft, not run; its layout assumptions and vendor API placeholders must be reconciled before use. Do not run its live API mode as part of a build.
+- [Python RFQ helper](tools/automate_us_quotes.py): stages vendor-specific ZIPs locally; see the quote automation section below. Live API integration remains experimental and is not required for package generation.
+
+## Quote automation (offline by default)
+
+The former `automate_us_quotes.py.txt` is now a runnable Python script.
+Its paths use the repository's real board and Cubix directories, regardless
+of the current working directory. Run from the repository root with Python 3.10+:
+
+```sh
+python3 contrib/cubix/tools/automate_us_quotes.py --out-dir rfq_packages
+python3 -m unittest discover -s contrib/cubix/tools -p test_automate_us_quotes.py -v
+```
+
+It produces two date-stamped local archives: the US PCBA package includes the
+original Rev B Gerber ZIP, complete KiCad project and libraries, PCBWay BOM,
+centroid, assembly instructions and RFQ specification; the mechanical package
+includes the original Rev 2 fit coupon and pilot duct STEP/STL, source,
+license/credits, case generator, dependency lock and mechanical RFQ notes.
+The specification requests a quote for five assembled boards with a first
+article before the remaining four; for duct work, one fit coupon and pilot
+set precede the other three. It excludes optional swirl rings and redundant
+JLC assembly files. The sleeve design and final case exports are not included;
+do not treat their requested quantities as fabrication-ready geometry.
+
+The script checks required files and Gerber ZIP integrity before writing any
+archives. Offline execution and the regression tests performed on Dec 28
+returned valid ZIPs with 20 PCBA and 15 mechanical entries; required contents
+were byte-checked and no network requests were made. All vendor communication,
+pricing and ordering remain separate. The optional `--live-api` mode is an
+unqualified prototype: it needs user-configured HTTPS endpoints plus vendor
+credentials in environment variables, and it was not invoked or tested against
+Mouser/MacroFab. Default mode never makes a request. No production order or
+safety release is authorized by generating the archives.
 
 ## Firmware and CAD build entry points
 
