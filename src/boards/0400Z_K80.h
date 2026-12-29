@@ -16,7 +16,7 @@
      GP5  Fan2 tach              GP13  1-Wire bus 2, card K80-2 (slots 3-4)
      GP6  LCD SCK   (SPI0)       GP14  1-Wire bus 3, card K80-3 (slots 5-6)
      GP7  LCD MOSI  (SPI0)       GP15  1-Wire bus 4, card K80-4 (slots 7-8)
-     GP26 reserved: heartbeat output to the independent cutoff
+     GP26 heartbeat output to the independent cutoff
      GP27 eFuse fault ladder (ADC1, C13)
      GP28 Wi-Fi module UART0 TX (C18)
      GP29 Wi-Fi module UART0 RX (C18)
@@ -25,9 +25,9 @@
    The LCD must use SPI0: libs/bb_spi_lcd-lib hard-codes spi0, and on the
    header SPI0 SCK/MOSI exist only on GP2/GP3 or GP6/GP7.
 
-   Reserved pins are left unconfigured, so they stay inputs with the
-   RP2350's default pull-down. A heartbeat input on the cutoff therefore
-   sees a steady low ("no permission") until firmware drives GP26.
+   GP26 is initialized low by heartbeat_0400z.c, then polled by core0.
+   It remains low until the C07 health evaluation and fault ladder permit it.
+   Other unused pins are left unconfigured.
 
    C18 changes from C14: GP28/GP29 now carry the Wi-Fi module link; the
    heartbeat moves from GP28 to GP26; the dedicated 12 V monitor on GP26

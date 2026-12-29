@@ -43,6 +43,12 @@ grep -A1 '^#if CUBIX_K80_PROFILE' "$src/fanpico.c" | grep -q 'state->k80_core1_t
 grep -A1 '^#if CUBIX_K80_PROFILE' "$src/command.c" | grep -q 'k80_status_request_clear();' \
 	&& echo "ok    command.c: SYS:FAULTS:CLEAR clears a latched FAULT line" \
 	|| { echo "FAIL  command.c: SYS:FAULTS:CLEAR does not clear the FAULT line"; gl=1; }
+grep -Fq 'in.efuse_pending = (s->fault_now & FAULT_LADDER_PENDING) != 0;' "$src/fanpico.c" \
+	&& echo "ok    fanpico.c: GP27 pending reaches C07" \
+	|| { echo "FAIL  fanpico.c: GP27 pending not delivered to C07"; gl=1; }
+grep -Fq 'k80_heartbeat_poll(k80_status_heartbeat_allowed(&k80_st, fanpico_state->fault_now));' "$src/fanpico.c" \
+	&& echo "ok    fanpico.c: GP26 uses C07 and newest ladder state" \
+	|| { echo "FAIL  fanpico.c: GP26 recipient missing"; gl=1; }
 [ $gl -eq 0 ] || exit 1
 
 if [ -z "${K80_GUARD:-}" ] || [ ! -f "$K80_GUARD" ]; then

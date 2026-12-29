@@ -56,6 +56,8 @@ static bool reasons(const struct k80_inputs *in, char *r, size_t len)
 	r[0] = 0;
 	if (in->core1_age_ms > K80_STATUS_CORE1_MS)
 		add(r, len, "core1 state %u ms old", (unsigned)in->core1_age_ms);
+	if (in->efuse_supported && in->efuse_pending)
+		add(r, len, "eFuse ladder PENDING");
 	if (in->efuse_supported && in->efuse_latched) {
 		add(r, len, "eFuse %s", in->efuse_str ? in->efuse_str : "fault");
 		now = true;

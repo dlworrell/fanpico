@@ -10,7 +10,7 @@ is still required.
 ## Unified publication
 
 See the [unified build plans, PCBWay files, firmware, BOMs and CAD renderings](UNIFIED_BUILD.md).
-The added heartbeat source is a prototype only; no safety qualification is claimed.
+GP26 is integrated in the prototype firmware; no safety qualification is claimed. See the [current Rev B heartbeat and fault review](docs/REV-B-GP26-RECONCILIATION.md). The iteration notes and earlier BOM revisions are historical, not the current build instructions.
 
 ## Board profiles
 
@@ -42,6 +42,7 @@ The added heartbeat source is a prototype only; no safety qualification is claim
 | C26 | Isolated "is the Cubix on?" input on board rev B (J5, optocoupler), read with `SYS:CUBIX?`; an indication, not permission to touch | `src/fault_ladder*`, `src/command.c`, `boards/fanpico-0400Z_K80/`, `docs/` |
 | Rev 7 | Parts list for the whole cooler with the current choices: FFB0412UHN-SP4Z fans, assembled rev A boards, 12 V supply, wiring, duct hardware and cleaning supplies. Host computer parts are no longer listed | `bom/CUBIX-K80-BOM-Rev7-DRAFT.csv` |
 | Rev 8 | Rev 7 with controller board rev B, its fitted optocoupler and the Cubix sense lead | `bom/CUBIX-K80-BOM-Rev8-DRAFT.csv` |
+| GP26 | PR #5 integrated the hardware heartbeat; the follow-up aligns pending GP27 state with C07 and checks the latest ladder snapshot | `src/heartbeat_0400z.*`, `src/k80_status.*`, `src/fanpico.c`, `heartbeat_0400z_test.c` |
 | Duct | J-shaped intake duct for one K80, revision 2 (CC BY-SA 4.0, not GPL). Never printed or tested | `duct/` |
 
 `contrib/cubix/upstream/` holds a patch for upstream fanpico, prepared
@@ -85,8 +86,10 @@ that in the K80 profiles no fan output drops below 100% from reset to the
 first `update_outputs()` (C06).
 
 `contrib/cubix/k80_status_test.sh` (run by `run_tests.sh`) runs the real
-`src/k80_status.c` on simulated time and, with `K80_GUARD` set to llm.asm's
-`scripts/k80/guard.sh`, feeds its lines to the real guard in real time (C07).
+`src/k80_status.c` and `src/heartbeat_0400z.c` on simulated time,
+including pending and invalid ladder state, individual and combined fan/eFuse
+faults, and recovery. With `K80_GUARD` set to llm.asm's
+`scripts/k80/guard.sh`, it also feeds lines to the real guard in real time (C07).
 
 `contrib/cubix/efuse_budget.py` (Python 3) is a worst-case eFuse fault budget
 from datasheet values; it exits non-zero if a check fails.

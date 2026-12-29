@@ -1,5 +1,12 @@
 # CUBIX: C16 per-card 1-Wire firmware
 
+> **Current Rev B status (2026-12-28):** This is a historical iteration record.
+> GP26 is now integrated into the 0400Z_K80 firmware and uses the C07
+> health decision and latest GP27 fault state. Earlier pin reservations,
+> outstanding software items and BOM decisions below describe that iteration.
+> See [current Rev B review](REV-B-GP26-RECONCILIATION.md); hardware and SAFE-01
+> qualification are still open.
+
 **Prepared by Claude · December 11, 2026 · Firmware draft, built and host-tested, never flashed**
 
 C16 makes the `0400Z_K80` firmware read **four separate 1-Wire buses**, one per K80, on GP12–GP15. A fault on one card's probe wiring now silences only that card's two probes, not all eight. This is the firmware side of Em's case C01. C15 did the wiring side.

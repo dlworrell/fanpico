@@ -162,7 +162,7 @@ add_executable(fanpico
   src/themes/lcd-background.s
   )
 
-# GP26 is reserved for the independent cutoff only on the 0400Z_K80.
+# GP26 drives the independent cutoff heartbeat only on the 0400Z_K80.
 if (FANPICO_BOARD STREQUAL "0400Z_K80")
   target_sources(fanpico PRIVATE src/heartbeat_0400z.c)
 endif()

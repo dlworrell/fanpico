@@ -8,9 +8,12 @@ ESP32-C3 bridge and parametric enclosure and J-shaped duct sources to Fanpico.
 **Prototype / review only. No production, flash or powered K80 authorization.**
 The PCB, ducts and enclosure have not been physically qualified. SAFE-01
 requires independent fault-to-shutdown verification; an SSR can fail short.
-The GP26 heartbeat source is staged, not integrated into the firmware build
-or validated as a safety mechanism. Do not use these files as a certified
-safety system.
+PR #5 integrated GP26 into the 0400Z_K80 firmware target. GP26 is a recipient
+of the C07 health decision, with the latest GP27 ladder state checked as well.
+Host regressions cover faults and pending state; target and independent
+physical safety verification remain open. See the
+[GP26 review](docs/REV-B-GP26-RECONCILIATION.md).
+Do not use these files as a certified safety system.
 
 ## Project files
 

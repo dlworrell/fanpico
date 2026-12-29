@@ -1,5 +1,12 @@
 # C06: Fans at full speed from power-on
 
+> **Current Rev B status (2026-12-28):** This is a historical iteration record.
+> GP26 is now integrated into the 0400Z_K80 firmware and uses the C07
+> health decision and latest GP27 fault state. Earlier pin reservations,
+> outstanding software items and BOM decisions below describe that iteration.
+> See [current Rev B review](REV-B-GP26-RECONCILIATION.md); hardware and SAFE-01
+> qualification are still open.
+
 CUBIX four-K80 cooling controller, iteration C06. Draft, 2026-12-11.
 **Not flashed or built into hardware.** SAFE-01 (the independent power
 cutoff) is still required and is not affected by anything here.
