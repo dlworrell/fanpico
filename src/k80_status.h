@@ -13,7 +13,7 @@
 
    OK is sent only while every check passes:
    - core1 (sensors, tach, fan outputs) is still publishing its state;
-   - no eFuse fault is latched (C13);
+   - the eFuse ladder has a valid reading and no fault is latched (C13);
    - every 1-Wire bus reports OK (C16);
    - at least K80_STATUS_MIN_PROBES probes are bound, and every bound
      probe is present and fresh (read within its vsensor timeout);
@@ -78,6 +78,7 @@ struct k80_inputs {
 	uint32_t now_ms;               /* time since boot */
 	uint32_t core1_age_ms;         /* age of the newest state from core1 */
 	bool efuse_supported;
+	bool efuse_pending; /* no valid debounced ladder reading yet */
 	uint8_t efuse_latched;         /* FAULT_LADDER_* bits */
 	const char *efuse_str;         /* those bits as text, e.g. "BRANCH" */
 	int n_fans;
@@ -99,6 +100,14 @@ struct k80_status {
 	uint32_t failing_since_ms;
 	char fault_line[K80_LINE_MAX];
 };
+
+/* A newly copied nonzero ladder state may arrive between C07 reports.
+ * GP26 must not keep the hardware watchdog alive on the older OK decision. */
+static inline bool k80_status_heartbeat_allowed(const struct k80_status *s,
+                                                 uint8_t fault_now)
+{
+	return s->healthy && fault_now == 0;
+}
 
 void k80_status_init(struct k80_status *s);
 

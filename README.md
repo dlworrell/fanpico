@@ -1,18 +1,8 @@
-
-# Fanpico: Programmable PWM (PC) Fan Controller
-
-[![CI](https://github.com/tjko/fanpico/actions/workflows/cmake.yml/badge.svg)](https://github.com/tjko/fanpico/actions/workflows/cmake.yml)
-[![CodeQL](https://github.com/tjko/fanpico/actions/workflows/codeql.yml/badge.svg)](https://github.com/tjko/fanpico/actions/workflows/codeql.yml)
-
-<p><a href="https://certification.oshwa.org/us002599.html" title="Open Source Hardware Association Certificate"><img align="right" width="10%" src="images/fanpico-oshw.svg" alt="[OSHW] US002599 | Certified open source hardware | oshwa.org/cert"></a></p>
-
-
-Fanpico is a smart PWM (PC) fan controller based around [Raspberry Pi Pico](https://www.raspberrypi.com/documentation/microcontrollers/raspberry-pi-pico.html) (RP2040 MCU). Fanpico operates as standalone controller that can be configured and left running. It does not require any drivers and doesn't care what OS is being used. FanPico is an Open-source hardware (OSHW) project.
-
-[![FanPico-0804D](images/fanpico-0804D-v1.3-small.jpg)](images/fanpico-0804D-v1.3-large.jpg?raw=true)
-[![FanPico-0401D](images/fanpico-0401D-small.jpg)](images/fanpico-0401D-large.jpg?raw=true)
+# Fanpico — Cubix 0400Z_K80 Rev B and original fan controllers
 
 ## FANPICO-0400Z_K80 — Cubix / Tesla K80 cooling controller (Rev B prototype)
+
+**Current Cubix development:** Rev B, prototype / quote-only. [Build plans](contrib/cubix/UNIFIED_BUILD.md) · [Board and KiCad files](boards/fanpico-0400Z_K80/) · [Duct and enclosure](contrib/cubix/duct/) · [Fault/heartbeat review](contrib/cubix/docs/REV-B-GP26-RECONCILIATION.md).
 
 This fork extends the original Fanpico project with a purpose-built controller
 for four passive NVIDIA Tesla K80 accelerator cards in a Cubix Xpander Desktop
@@ -24,6 +14,21 @@ designed as a standalone cooling subsystem. The board uses the Waveshare
 
 *Rev B KiCad board render, not a photographed or qualified production PCB.
 The original Fanpico models and firmware profiles remain available.*
+
+### How Rev B differs from the stock boards
+
+| Firmware profile | Fans / motherboard inputs | Tach | 1-Wire buses | Cubix safeguards |
+|---|---:|---|---|---|
+| 0200 | 2 / 0 | Direct | 1 | Stock controller |
+| 0401D | 4 / 1 | Direct | 1 | Stock controller |
+| 0804 | 8 / 4 | Direct | None | Stock controller |
+| 0804D | 8 / 4 | Multiplexed | 1 (shared) | Stock controller |
+| 0804D_K80 | 8 / 4 | Multiplexed | 1 (dedicated) | C07 guard; GP27 fault ladder |
+| **0400Z_K80 Rev B** | **4 / 0** | **Direct** | **4 independent** | **C07, GP27 ladder, GP26 watchdog, J5 isolated power sense** |
+
+The stock models remain supported; the new board is a distinct hardware and
+firmware profile, not a replacement for their pinouts. The OSHW badge and CI
+badges in the original project section refer to upstream, not Rev B certification.
 
 ### Why a new board?
 
@@ -126,7 +131,7 @@ GP17–GP25 underside pads are not used. The profiles are not pin-compatible.
 | I²C SDA / SCL | GP2 / GP3 | GP2 / GP3 | Not fitted |
 | TTL console UART TX / RX | GP0 / GP1 | GP0 / GP1 | No external TTL console; USB for setup |
 | Board status LED | GP25 | GP25 | GP16 onboard WS2812 (not driven by current firmware) |
-| Independent watchdog heartbeat | — | — | GP26 reserved for hardware watchdog |
+| Independent watchdog heartbeat | — | — | GP26 firmware-driven health heartbeat |
 | eFuse fault and Cubix sense | — | — | GP27 (ADC1), shared fault ladder |
 | Dedicated Wi-Fi PPP UART | — | — | GP28 TX / GP29 RX, UART0 |
 
@@ -153,7 +158,7 @@ The system has two distinct heartbeat paths:
 
 - **Host software guard (C07):** firmware emits a status line every 500 ms
   (`OK`, `WAIT`, `WARN`, latched `FAULT`) based on core liveness, fan RPM,
-  eFuse, bus and bound-probe checks. The existing llm.asm guard expects the
+  eFuse (including an unread ladder), bus and bound-probe checks. The existing llm.asm guard expects the
   USB serial stream; this is useful during controlled bring-up, not a
   replacement for an independent cutoff. The current minimum bound probe
   count is one, so an `OK` line alone cannot prove all eight intended
@@ -165,13 +170,13 @@ The system has two distinct heartbeat paths:
   the output low when the supplied health condition is false. This uses
   the RP2350's existing timebase, not a separate free-running oscillator;
   continued pulses must depend on healthy firmware execution. Rev B
-  reserves GP26 for the external hardware watchdog. These source files
-  are present in the merged source tree.
-  On the current merged baseline, the firmware CMake target and main
-  polling loop do not yet reference the module. The build integration
-  and final health predicate need to be recovered or completed and tested
-  on the target, followed by independent fault-to-shutdown qualification. J5 provides isolated Cubix power indication but cannot
-  open a stuck relay.
+  uses GP26 for the external hardware watchdog. PR #5 integrated the module
+  into the 0400Z_K80 target and core0 polling loop. The shared C07 decision
+  now includes a pending GP27 ladder reading; GP26 also checks the latest
+  copied core0 ladder state between C07 evaluations. J5 reports Cubix power
+  separately; it is not itself a fault or proof of mains isolation.
+  Host tests exercise the recipient predicate; target timing and independent
+  physical cutoff qualification remain unverified. J5 cannot open a stuck relay.
 
 See [C06: PWM from power-on](contrib/cubix/docs/C06-Full-Speed-From-Power-On.md),
 [C07: host status](contrib/cubix/docs/C07-Status-Line-For-The-Kit-Guard.md)
@@ -205,6 +210,19 @@ build, not a release UF2 or authorization to flash or power the system.
 [Open the full-resolution 720p MP4](contrib/cubix/duct/render/cubix-concept.mp4) (silent, 10 seconds).
 
 Illustrative concept only; prototype safety and physical validation remain open.
+
+## Original Fanpico project
+
+[![Upstream CI](https://github.com/tjko/fanpico/actions/workflows/cmake.yml/badge.svg)](https://github.com/tjko/fanpico/actions/workflows/cmake.yml)
+[![Upstream CodeQL](https://github.com/tjko/fanpico/actions/workflows/codeql.yml/badge.svg)](https://github.com/tjko/fanpico/actions/workflows/codeql.yml)
+
+<p><a href="https://certification.oshwa.org/us002599.html" title="Open Source Hardware Association Certificate"><img align="right" width="10%" src="images/fanpico-oshw.svg" alt="[OSHW] US002599 | Certified open source hardware | oshwa.org/cert"></a></p>
+
+
+Fanpico is a smart PWM (PC) fan controller based around [Raspberry Pi Pico](https://www.raspberrypi.com/documentation/microcontrollers/raspberry-pi-pico.html) (RP2040 MCU). Fanpico operates as standalone controller that can be configured and left running. It does not require any drivers and doesn't care what OS is being used. FanPico is an Open-source hardware (OSHW) project.
+
+[![FanPico-0804D](images/fanpico-0804D-v1.3-small.jpg)](images/fanpico-0804D-v1.3-large.jpg?raw=true)
+[![FanPico-0401D](images/fanpico-0401D-small.jpg)](images/fanpico-0401D-large.jpg?raw=true)
 
 ## What is it for?
 * Fanpico is for customizing fan "curves" to fine tune how your motherboard controlled fans run.

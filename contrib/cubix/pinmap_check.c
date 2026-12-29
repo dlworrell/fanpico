@@ -36,8 +36,7 @@ int main(void)
 		{ ONEWIRE_PIN3, "1-Wire bus 3" }, { ONEWIRE_PIN4, "1-Wire bus 4" },
 		{ FAULT_LADDER_PIN, "fault ladder" },
 		{ NETLINK_TX_PIN, "Wi-Fi link TX" }, { NETLINK_RX_PIN, "Wi-Fi link RX" },
-		/* reserved for a later iteration */
-		{ HEARTBEAT_PIN_RESERVED, "reserved heartbeat out" },
+		{ HEARTBEAT_PIN_RESERVED, "watchdog heartbeat out" },
 	};
 	int n = sizeof(used) / sizeof(used[0]);
 
@@ -75,6 +74,9 @@ int main(void)
 	    !(NETLINK_TX_PIN == 0 || NETLINK_TX_PIN == 12 || NETLINK_TX_PIN == 16 || NETLINK_TX_PIN == 28) ||
 	    !(NETLINK_RX_PIN == 1 || NETLINK_RX_PIN == 13 || NETLINK_RX_PIN == 17 || NETLINK_RX_PIN == 29))
 		fail("Wi-Fi link pins are not a UART0 TX/RX pair", NETLINK_TX_PIN);
+
+	if (HEARTBEAT_PIN_RESERVED != 26)
+		fail("Rev B watchdog WDI must use GP26", HEARTBEAT_PIN_RESERVED);
 
 	if (ONEWIRE_BUS_COUNT != 4) {
 		printf("FAIL  expected one 1-Wire bus per card (4)\n");

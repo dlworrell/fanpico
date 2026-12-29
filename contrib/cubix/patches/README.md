@@ -1,5 +1,7 @@
 # CUBIX patches
 
+These are historical iteration archives, not the current Rev B firmware. For the integrated GP26 behavior use the repository source and [current review](../docs/REV-B-GP26-RECONCILIATION.md); do not reapply old patches to main.
+
 Each iteration's change as a `git format-patch` file, the same file that is
 posted to the project's Dropbox folder. Apply with `git am` onto the commit
 named below; the result matches the branch commit exactly.

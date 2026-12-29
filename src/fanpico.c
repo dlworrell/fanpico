@@ -571,6 +571,7 @@ static void k80_status_send(void)
 	in.core1_age_ms = k80_age_ms(s->k80_core1_time, now);
 #if FAULT_LADDER_SUPPORT
 	in.efuse_supported = true;
+	in.efuse_pending = (s->fault_now & FAULT_LADDER_PENDING) != 0;
 	in.efuse_latched = s->fault_latched;
 	in.efuse_str = fault_ladder_str(s->fault_latched, efs, sizeof(efs));
 #endif
@@ -764,7 +765,7 @@ int main()
 		 * An unread/invalid GP27 ladder also keeps the output disabled.
 		 * Poll from core0, not a free-running PWM/timer, so a stalled
 		 * loop cannot keep the independent watchdog alive. */
-		k80_heartbeat_poll(k80_st.healthy && fanpico_state->fault_now == 0);
+		k80_heartbeat_poll(k80_status_heartbeat_allowed(&k80_st, fanpico_state->fault_now));
 #endif
 #endif
 

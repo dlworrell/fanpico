@@ -123,10 +123,13 @@ this board stay electrically separate. No copper of the controller side comes wi
    and temperatures.
 2. Donovan's GP26 10 Hz heartbeat source is now present in
    [src/heartbeat_0400z.c](../../src/heartbeat_0400z.c) and
-   [src/heartbeat_0400z.h](../../src/heartbeat_0400z.h). At this baseline it
-   is not referenced by the controller CMake target or polling loop. Target
-   build integration, the health predicate and watchdog behavior need
-   verification before the cutoff may be relied upon.
+   [src/heartbeat_0400z.h](../../src/heartbeat_0400z.h). PR #5 integrated it
+   into the dedicated CMake target and core0 polling loop. The current
+   source uses the C07 health decision and the latest GP27 ladder reading
+   to inhibit GP26 on faults. Host regression evidence is available; target
+   build and physical watchdog/cutoff verification remain required before
+   the cutoff may be relied upon. See the
+   [GP26 review](../../contrib/cubix/docs/REV-B-GP26-RECONCILIATION.md).
 3. A single SSR can fail shorted. J5 can now show that the Cubix still has power,
    but the board has no second way to switch it off.
 4. The review's hold on assembling this board has not been lifted.
